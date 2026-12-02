@@ -6,12 +6,14 @@ FastAPI バックエンドエントリポイント
 LLM とジオコーディングを使って建物を特定し、案内回答を返す。
 """
 
+import difflib
 import json
 import math
 import os
 import re
 import sys
 import time
+import unicodedata
 from datetime import datetime
 from typing import Optional
 from urllib.parse import urlparse
@@ -141,6 +143,10 @@ class AskResponse(BaseModel):
     audio_path: Optional[str]
     analysis: dict
     found_target: Optional[dict]
+    ambiguity: Optional[dict] = None
+    search_tags: list = Field(default_factory=list)
+    top_results: list = Field(default_factory=list)
+    overpass: Optional[dict] = None
 
 
 class LlmInfoResponse(BaseModel):
@@ -267,18 +273,27 @@ def nominatim_search(query: str, lat: Optional[float] = None, lon: Optional[floa
 # Overpass API による周辺 POI 検索・候補ランキング
 # ==============================================================================
 
-OVERPASS_ENDPOINTS = [
-    "https://overpass-api.de/api/interpreter",
-    # 予備エンドポイント（メインが 429/5xx/タイムアウトのときに使う）
+def _env_list(name: str, default: str) -> list[str]:
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
+OVERPASS_ENDPOINTS = _env_list(
+    "OVERPASS_ENDPOINTS",
+    "https://overpass-api.de/api/interpreter,"
     "https://overpass.kumi.systems/api/interpreter",
-]
+) or ["https://overpass-api.de/api/interpreter"]
 # 後方互換（既存コード・テストからの参照用）
 OVERPASS_URL = OVERPASS_ENDPOINTS[0]
 OVERPASS_RADIUS_M = 500
-# Overpass は 30〜70 秒かかることがあるため、既定を 60 秒にする
-OVERPASS_TIMEOUT_SEC = int(os.getenv("OVERPASS_TIMEOUT_SEC", "60"))
+# 公開 Overpass の 502 / read timeout を避けるため、1エンドポイントあたりを短くする
+OVERPASS_TIMEOUT_SEC = int(os.getenv("OVERPASS_TIMEOUT_SEC", "25"))
 # Overpass QL 側の timeout は HTTP より少し短くして、サーバ側で打ち切らせる
-OVERPASS_QUERY_TIMEOUT = max(5, OVERPASS_TIMEOUT_SEC - 10)
+OVERPASS_QUERY_TIMEOUT = max(5, OVERPASS_TIMEOUT_SEC - 5)
+# 同一地点・同一タグの結果を短時間キャッシュする（秒）
+OVERPASS_CACHE_TTL_SEC = float(os.getenv("OVERPASS_CACHE_TTL_SEC", "60"))
+
+_OVERPASS_CACHE: dict = {}
+_OVERPASS_PREFERRED_ENDPOINT = 0
 
 # 候補の osm_class として優先的に使う OSM キー
 OSM_CLASS_KEYS = (
@@ -289,6 +304,81 @@ OSM_CLASS_KEYS = (
 # 8方位（北から時計回り）
 CARDINAL_ORDER = ["north", "northeast", "east", "southeast",
                   "south", "southwest", "west", "northwest"]
+
+# Nominatim に投げても一般的すぎて誤爆するクラス語。
+# これらは Overpass のタグ検索に任せる。
+GENERIC_FEATURE_KEYWORDS = {
+    "建物", "施設", "駅", "ホテル", "旅館", "博物館", "美術館", "記念館",
+    "神社", "寺院", "教会", "城", "塔", "空港", "公園", "競技場",
+    "スポーツ施設", "観光名所", "観光地", "観光スポット", "カフェ",
+    "レストラン", "コンビニ", "病院", "学校", "大学", "店", "お店",
+    "商業施設", "宗教施設", "図書館", "公共施設",
+}
+
+# クラス語だけの質問に対する専用の検索タグ。
+# mapfeatures.csv の類似度検索では「建物」が historic=building、
+# 「商業施設」が landuse=commercial のような対象外タグになりやすいため、
+# クラスごとに Overpass へ渡すタグを明示する。
+GENERIC_BUILDING_SEARCH_TAGS = ["building=yes"]
+GENERIC_RETAIL_SEARCH_TAGS = [
+    "building=retail",
+    "shop=mall",
+    "building=commercial",
+    "building=yes",
+]
+GENERIC_WORSHIP_SEARCH_TAGS = [
+    "amenity=place_of_worship",
+    "building=shrine",
+    "building=temple",
+    "building=church",
+]
+# 学校は `amenity=school` の POI が無い地点でも `building=school` が付く。
+# 建物ポリゴンを拾えるよう building を先に置く。
+GENERIC_SCHOOL_SEARCH_TAGS = ["building=school", "amenity=school"]
+GENERIC_UNIVERSITY_SEARCH_TAGS = ["amenity=university", "building=university"]
+GENERIC_HOSPITAL_SEARCH_TAGS = ["amenity=hospital", "building=hospital"]
+GENERIC_LIBRARY_SEARCH_TAGS = ["amenity=library", "building=library"]
+# `building=public` は日本の公共建築で使われる。
+GENERIC_PUBLIC_SEARCH_TAGS = ["building=public", "amenity=community_centre"]
+
+GENERIC_SEARCH_PROFILES = {
+    "建物": GENERIC_BUILDING_SEARCH_TAGS,
+    "商業施設": GENERIC_RETAIL_SEARCH_TAGS,
+    "宗教施設": GENERIC_WORSHIP_SEARCH_TAGS,
+    "神社": GENERIC_WORSHIP_SEARCH_TAGS,
+    "寺院": GENERIC_WORSHIP_SEARCH_TAGS,
+    "教会": GENERIC_WORSHIP_SEARCH_TAGS,
+    "学校": GENERIC_SCHOOL_SEARCH_TAGS,
+    "大学": GENERIC_UNIVERSITY_SEARCH_TAGS,
+    "病院": GENERIC_HOSPITAL_SEARCH_TAGS,
+    "図書館": GENERIC_LIBRARY_SEARCH_TAGS,
+    "公共施設": GENERIC_PUBLIC_SEARCH_TAGS,
+}
+
+# 「建物」は searchsynonyms の JA_STOPWORDS で feature_keywords から落ちる。
+# その場合は質問文にクラス語が含まれているかで補完する。
+GENERIC_SEARCH_FALLBACKS = (
+    ("商業施設", GENERIC_RETAIL_SEARCH_TAGS),
+    ("宗教施設", GENERIC_WORSHIP_SEARCH_TAGS),
+    ("神社", GENERIC_WORSHIP_SEARCH_TAGS),
+    ("寺院", GENERIC_WORSHIP_SEARCH_TAGS),
+    ("教会", GENERIC_WORSHIP_SEARCH_TAGS),
+    ("図書館", GENERIC_LIBRARY_SEARCH_TAGS),
+    ("公共施設", GENERIC_PUBLIC_SEARCH_TAGS),
+    ("学校", GENERIC_SCHOOL_SEARCH_TAGS),
+    ("大学", GENERIC_UNIVERSITY_SEARCH_TAGS),
+    ("病院", GENERIC_HOSPITAL_SEARCH_TAGS),
+    ("建物", GENERIC_BUILDING_SEARCH_TAGS),
+)
+
+# 駅の検索タグは railway=station を最優先にする。
+# 近くに tram_stop があると、距離だけで tram_stop が上位になるため。
+STATION_TAG_PRIORITY = [
+    "railway=station",
+    "public_transport=station",
+    "railway=halt",
+    "railway=tram_stop",
+]
 
 # facing（進行方向）→ 方位角。英語キーと日本語表記の両方を受け付ける。
 FACING_BEARINGS = {
@@ -327,18 +417,21 @@ def _overpass_tag_filter(tag: str) -> Optional[str]:
     return f'["{tag}"]'
 
 
-def overpass_search(
+def overpass_search_with_meta(
     lat: float,
     lon: float,
     tags,
     radius: int = OVERPASS_RADIUS_M,
-) -> list:
-    """
-    現在地周辺の POI を Overpass API で検索する。
+    use_cache: bool = True,
+    sticky: bool = True,
+) -> tuple[list, dict]:
+    """現在地周辺の POI を検索し、候補と診断情報を返す。
 
-    :param tags: ``["amenity=cafe", "building"]`` のような OSM タグ候補
-    :return: 候補 dict のリスト（距離・方位つき）。失敗時は空リスト。
+    診断情報には実際に使ったクエリ・エンドポイント・HTTP ステータス・
+    経過時間・キャッシュヒットを含める（results.jsonl に残すため）。
     """
+    global _OVERPASS_PREFERRED_ENDPOINT
+
     filters = []
     seen = set()
     for tag in tags or []:
@@ -347,8 +440,19 @@ def overpass_search(
             seen.add(f)
             filters.append(f)
 
+    meta = {
+        "query": None,
+        "tags": filters[:4],
+        "endpoint": None,
+        "status_code": None,
+        "elapsed_ms": 0,
+        "error": None,
+        "cache_hit": False,
+        "element_count": 0,
+        "attempts": [],
+    }
     if not filters:
-        return []
+        return [], meta
 
     # クエリが大きくなりすぎないよう最大 4 タグまで。
     # nwr で node/way/relation をまとめて検索し、クエリのパーツ数を削減する。
@@ -360,9 +464,41 @@ def overpass_search(
         f"[out:json][timeout:{OVERPASS_QUERY_TIMEOUT}];"
         f"({''.join(parts)});out center tags;"
     )
+    meta["query"] = query
 
-    elements = []
-    for endpoint in OVERPASS_ENDPOINTS:
+    cache_key = (
+        round(float(lat), 5),
+        round(float(lon), 5),
+        tuple(filters[:4]),
+        int(radius),
+    )
+    now = time.monotonic()
+    if use_cache:
+        cached = _OVERPASS_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            _, elements, cached_meta = cached
+            meta.update(cached_meta)
+            meta["cache_hit"] = True
+            meta["elapsed_ms"] = 0
+            meta["query"] = query
+            return _elements_to_candidates(elements, lat, lon), meta
+
+    order = list(range(len(OVERPASS_ENDPOINTS)))
+    if sticky and 0 <= _OVERPASS_PREFERRED_ENDPOINT < len(OVERPASS_ENDPOINTS):
+        preferred = _OVERPASS_PREFERRED_ENDPOINT
+        order.remove(preferred)
+        order.insert(0, preferred)
+
+    total_started = time.perf_counter()
+    elements = None
+    for index in order:
+        endpoint = OVERPASS_ENDPOINTS[index]
+        attempt = {
+            "endpoint": endpoint,
+            "status_code": None,
+            "elapsed_ms": 0,
+            "error": None,
+        }
         started = time.perf_counter()
         try:
             resp = requests.post(
@@ -371,20 +507,63 @@ def overpass_search(
                 headers=OSM_HEADERS,
                 timeout=OVERPASS_TIMEOUT_SEC,
             )
+            attempt["status_code"] = getattr(resp, "status_code", None)
             resp.raise_for_status()
             elements = resp.json().get("elements", [])
+            _OVERPASS_PREFERRED_ENDPOINT = index
+            meta.update(
+                endpoint=endpoint,
+                status_code=attempt["status_code"],
+                error=None,
+                element_count=len(elements),
+            )
             break
-        except Exception as e:
-            elapsed = round(time.perf_counter() - started, 1)
-            status = getattr(getattr(e, "response", None), "status_code", None)
+        except Exception as e:  # noqa: BLE001 - 次のエンドポイントへ切り替える
+            attempt["error"] = str(e)
+            meta.update(
+                endpoint=endpoint,
+                status_code=attempt["status_code"],
+                error=str(e),
+            )
             print(
-                f"[Overpass error] endpoint={endpoint} elapsed={elapsed}s "
-                f"status={status} {e}",
+                f"[Overpass error] endpoint={endpoint} "
+                f"status={attempt['status_code']} {e}",
                 file=sys.stderr,
             )
-    else:
-        return []
+        finally:
+            attempt["elapsed_ms"] = round(
+                (time.perf_counter() - started) * 1000, 1
+            )
+            meta["attempts"].append(attempt)
 
+    meta["elapsed_ms"] = round((time.perf_counter() - total_started) * 1000, 1)
+
+    if elements is None:
+        return [], meta
+
+    if use_cache and OVERPASS_CACHE_TTL_SEC > 0:
+        cache_meta = {
+            key: meta[key]
+            for key in (
+                "tags",
+                "endpoint",
+                "status_code",
+                "elapsed_ms",
+                "error",
+                "element_count",
+                "attempts",
+            )
+        }
+        _OVERPASS_CACHE[cache_key] = (
+            time.monotonic() + OVERPASS_CACHE_TTL_SEC,
+            elements,
+            cache_meta,
+        )
+
+    return _elements_to_candidates(elements, lat, lon), meta
+
+
+def _elements_to_candidates(elements: list, lat: float, lon: float) -> list:
     candidates = []
     for element in elements:
         tags_dict = element.get("tags") or {}
@@ -425,6 +604,19 @@ def overpass_search(
     return candidates
 
 
+def overpass_search(
+    lat: float,
+    lon: float,
+    tags,
+    radius: int = OVERPASS_RADIUS_M,
+) -> list:
+    """後方互換用。候補だけを返す（テストではキャッシュ・スティッキーを使わない）。"""
+    candidates, _ = overpass_search_with_meta(
+        lat, lon, tags, radius=radius, use_cache=False, sticky=False
+    )
+    return candidates
+
+
 def _parse_facing(facing: Optional[str]) -> Optional[float]:
     """facing 文字列を方位角に変換する。不明なら None。"""
     if not facing:
@@ -442,10 +634,16 @@ def _direction_match_score(bearing: float, analysis: dict, facing: Optional[str]
     - 相対方向だが facing が無く判定できない: 0.5
     """
     directions = analysis.get("directions") or []
-    if not directions:
-        return 0.5
-
     facing_bearing = _parse_facing(facing)
+
+    if not directions:
+        # 質問に方向表現が無くても、デバイスの facing をソフトな事前分布として使う。
+        # 正面 1.0 → 真横 0.5 → 真後ろ 0.0。
+        if facing_bearing is None:
+            return 0.5
+        delta = abs((bearing - facing_bearing + 180) % 360 - 180)
+        return round(max(0.0, 1.0 - delta / 180.0), 3)
+
     candidate_cardinal = CARDINAL_ORDER[round(bearing / 45) % 8]
 
     evaluable = False
@@ -468,19 +666,26 @@ def _direction_match_score(bearing: float, analysis: dict, facing: Optional[str]
     return 1.0 if matched else 0.0
 
 
-def _tag_match_score(candidate: dict, analysis: dict) -> float:
-    """候補のタグ・名称が解析結果のタグ候補/キーワードにどれだけ一致するか。"""
+def _tag_match_score(candidate: dict, analysis: dict, search_tags=None) -> float:
+    """候補のタグ・名称が解析結果のタグ候補/キーワードにどれだけ一致するか。
+
+    `search_tags`（実際に Overpass へ渡したタグ）があればそれを優先する。
+    `expanded_tags` だけを見ると、top_results 由来のタグで検索した場合に
+    タグ一致が常に 0 になるため。
+    """
     tags = candidate.get("tags") or {}
-    expanded_tags = [t for t in (analysis.get("expanded_tags") or []) if isinstance(t, str) and "=" in t]
+    tag_candidates = [
+        t
+        for t in (search_tags or analysis.get("expanded_tags") or [])
+        if isinstance(t, str) and "=" in t
+    ]
 
     tag_score = 0.0
-    if expanded_tags:
-        matches = 0
-        for tag in expanded_tags:
-            key, value = tag.split("=", 1)
-            if str(tags.get(key.strip(), "")) == value.strip():
-                matches += 1
-        tag_score = matches / len(expanded_tags)
+    for rank, tag in enumerate(tag_candidates[:8]):
+        key, value = tag.split("=", 1)
+        if str(tags.get(key.strip(), "")) == value.strip():
+            # 上位のタグほど高く評価する（1.0, 0.9, 0.8, ...）
+            tag_score = max(tag_score, max(0.3, 1.0 - 0.1 * rank))
 
     name = candidate.get("name") or ""
     keywords = analysis.get("feature_keywords") or []
@@ -494,6 +699,7 @@ def rank_candidates(
     analysis: dict,
     facing: Optional[str] = None,
     radius: int = OVERPASS_RADIUS_M,
+    search_tags=None,
 ) -> list:
     """
     候補を「タグ一致度・近さ・方位一致度」でランキングする。
@@ -504,7 +710,7 @@ def rank_candidates(
     for candidate in candidates:
         distance = candidate.get("distance_meters") or 0
         proximity = max(0.0, 1.0 - distance / radius)
-        tag_score = _tag_match_score(candidate, analysis)
+        tag_score = _tag_match_score(candidate, analysis, search_tags=search_tags)
         direction_score = _direction_match_score(
             candidate.get("bearing") or 0.0, analysis, facing
         )
@@ -563,6 +769,205 @@ def write_timings_log(record):
         print(f"[timings log warning] {e}", file=sys.stderr)
 
 
+def _generic_search_profile(feature_keywords, question: str):
+    """クラス語だけの質問に対する検索タグを返す。該当しなければ None。"""
+    keywords = [str(k) for k in (feature_keywords or [])]
+    for keyword in keywords:
+        if keyword in GENERIC_SEARCH_PROFILES:
+            return list(GENERIC_SEARCH_PROFILES[keyword])
+
+    # 解析結果にクラス語が残っていない場合だけ、質問文から補完する。
+    # （「建物」は JA_STOPWORDS で feature_keywords から落ちるため）
+    if keywords:
+        return None
+    for keyword, tags in GENERIC_SEARCH_FALLBACKS:
+        if keyword in (question or ""):
+            return list(tags)
+    return None
+
+
+def _prioritize_station_tags(search_tags):
+    """駅の検索タグを railway=station 優先に並べ替える。"""
+    if "railway=station" not in search_tags:
+        return search_tags
+    head = [tag for tag in STATION_TAG_PRIORITY if tag in search_tags]
+    tail = [tag for tag in search_tags if tag not in head]
+    return head + tail
+
+
+# 「駅」質問で除外するバス系タグ。
+# 宮崎駅バスセンターのように amenity=bus_station かつ public_transport=station を
+# 持つ地物が、駅本体より近いために選ばれるのを防ぐ。
+BUS_TRANSPORT_AMENITIES = {"bus_station"}
+BUS_TRANSPORT_HIGHWAYS = {"bus_stop"}
+BUS_TRANSPORT_KEYWORDS = ("バス停", "バスターミナル", "バス乗り場", "バス乗りば")
+
+
+def _is_bus_transport(candidate: dict) -> bool:
+    tags = candidate.get("tags") or {}
+    return (
+        tags.get("amenity") in BUS_TRANSPORT_AMENITIES
+        or tags.get("highway") in BUS_TRANSPORT_HIGHWAYS
+    )
+
+
+def _wants_bus_transport(question: str) -> bool:
+    return any(keyword in (question or "") for keyword in BUS_TRANSPORT_KEYWORDS)
+
+
+def _drop_bus_transport_candidates(candidates: list, question: str = "") -> list:
+    """「駅」質問からバス停・バスターミナルを除く。
+
+    - 質問がバス停を明示している場合は何もしない。
+    - railway の候補が1件も無い場合は、駅が見つからないよりバス停を出す方が
+      ましなので、元のリストを返す。
+    """
+    if not candidates or _wants_bus_transport(question):
+        return candidates
+    if not any((c.get("tags") or {}).get("railway") for c in candidates):
+        return candidates
+    filtered = [c for c in candidates if not _is_bus_transport(c)]
+    return filtered or candidates
+
+
+def _has_notability(candidate: dict) -> bool:
+    tags = candidate.get("tags") or {}
+    return bool(tags.get("wikidata") or tags.get("wikipedia"))
+
+
+def _has_name(candidate: dict) -> bool:
+    tags = candidate.get("tags") or {}
+    return bool(tags.get("name"))
+
+
+def _prefer_notable_candidates(candidates: list) -> list:
+    """汎用クラス語の検索で、無名・非著名な候補を後回しにする。
+
+    「建物」「商業施設」「宗教施設」の検索では、近くの無名建物や無名POIが
+    距離順で上位を占めやすい。wikidata/wikipedia を持つ候補、次に name を
+    持つ候補を優先し、どちらも無ければ全候補に戻す。
+    """
+    for predicate in (_has_notability, _has_name):
+        filtered = [c for c in candidates if predicate(c)]
+        if filtered:
+            return filtered
+    return candidates
+
+
+# ==============================================================================
+# 同クラス密集時の曖昧判定（P3）
+# ==============================================================================
+
+# 上位2候補が「同じクラス・近い距離・近いスコア」なら1つに断定しない。
+# 閾値は既存100件の候補リストで校正した（詳細は
+# docs/implementation_plan_landmark_accuracy_20261125.md §6.5）。
+AMBIGUITY_DISTANCE_M = 120
+AMBIGUITY_SCORE_DELTA = 0.06
+AMBIGUITY_NAME_RATIO = 0.85
+AMBIGUITY_MAX_CANDIDATES = 3
+_AMBIGUITY_PUNCT = "（）()【】[]「」『』・,，.。!！?？-ー_/／ "
+
+
+def _normalize_candidate_name(name: str) -> str:
+    value = unicodedata.normalize("NFKC", name or "").lower()
+    for ch in _AMBIGUITY_PUNCT:
+        value = value.replace(ch, "")
+    return value.lstrip("の")
+
+
+def _is_same_name(a: str, b: str) -> bool:
+    normalized_a = _normalize_candidate_name(a)
+    normalized_b = _normalize_candidate_name(b)
+    if not normalized_a or not normalized_b:
+        return False
+    if normalized_a == normalized_b:
+        return True
+    return (
+        difflib.SequenceMatcher(None, normalized_a, normalized_b).ratio()
+        >= AMBIGUITY_NAME_RATIO
+    )
+
+
+def _dedupe_named_candidates(candidates: list) -> list:
+    """同名（表記ゆれ含む）の候補を1件にまとめる。
+
+    OSM には同じ名称のノードとウェイが併存することがある。
+    「秋葉古道」が2件並ぶと正解が3番目に隠れ、曖昧表示が意味を成さない。
+    """
+    deduped = []
+    for candidate in candidates or []:
+        name = candidate.get("name") or ""
+        if name and any(
+            _is_same_name(name, other.get("name") or "") for other in deduped
+        ):
+            continue
+        deduped.append(candidate)
+    return deduped
+
+
+def detect_ambiguity(
+    candidates: list,
+    distance_m: int = AMBIGUITY_DISTANCE_M,
+    score_delta: float = AMBIGUITY_SCORE_DELTA,
+) -> dict:
+    """上位候補が同クラスで近接・同スコアのとき、曖昧情報を返す。
+
+    `found_target`（＝採点対象）は変えず、回答の断定を緩めるためだけに使う。
+    戻り値は常に dict で、該当しなければ ``is_ambiguous=False``。
+    """
+    result = {
+        "is_ambiguous": False,
+        "distance_threshold_m": distance_m,
+        "score_threshold": score_delta,
+        "candidates": [],
+    }
+    named = [c for c in (candidates or []) if c.get("name")]
+    unique = _dedupe_named_candidates(named)
+    if len(unique) < 2:
+        return result
+
+    top = unique[0]
+    top_class = (top.get("osm_class"), top.get("osm_type"))
+    same_class = [
+        c
+        for c in unique[1:]
+        if (c.get("osm_class"), c.get("osm_type")) == top_class
+    ]
+    if not same_class:
+        return result
+
+    top_distance = top.get("distance_meters") or 0
+    top_score = top.get("score") or 0
+    ambiguous = [top]
+    for candidate in same_class:
+        distance = candidate.get("distance_meters") or 0
+        score = candidate.get("score") or 0
+        if (
+            abs(top_distance - distance) <= distance_m
+            and abs(top_score - score) <= score_delta
+        ):
+            ambiguous.append(candidate)
+            if len(ambiguous) >= AMBIGUITY_MAX_CANDIDATES:
+                break
+
+    if len(ambiguous) < 2:
+        return result
+
+    result["is_ambiguous"] = True
+    result["candidates"] = [
+        {
+            "name": candidate.get("name"),
+            "distance_meters": candidate.get("distance_meters"),
+            "vector_name": candidate.get("vector_name"),
+            "osm_class": candidate.get("osm_class"),
+            "osm_type": candidate.get("osm_type"),
+            "score": candidate.get("score"),
+        }
+        for candidate in ambiguous
+    ]
+    return result
+
+
 def build_geolocate_result(
     question: str,
     analysis: dict,
@@ -589,22 +994,46 @@ def build_geolocate_result(
     expanded_tags = analysis.get("expanded_tags", [])
     feature_keywords = analysis.get("feature_keywords", [])
     search_tags = collect_search_tags(analysis, top_results=top_results)
+
+    # 検索クエリの決定
+    # 「ホテル」「駅」のようなクラス語だけの質問は、Nominatim だと別の施設を
+    # 拾いやすい（例: 「このホテルは何？」→ 数百m離れた別ホテル）。
+    # クラス語だけの場合は Nominatim を飛ばし、Overpass のタグ検索に任せる。
+    generic_only = bool(feature_keywords) and all(
+        keyword in GENERIC_FEATURE_KEYWORDS for keyword in feature_keywords
+    )
+    resolved_name = (
+        resolved_entities[0].get("matched_name", "") if resolved_entities else ""
+    )
+
+    # クラス語だけの質問は、類似度検索のタグではなくクラス専用タグで検索する。
+    # 例: 「この建物は何？」→ building=yes（historic=building では0件）
+    generic_profile = None
+    if not resolved_name or resolved_name in GENERIC_FEATURE_KEYWORDS:
+        generic_profile = _generic_search_profile(feature_keywords, question)
+    if generic_profile:
+        search_tags = generic_profile
+
+    # 駅は railway=station を優先する（近くの tram_stop に負けないように）。
+    if "駅" in feature_keywords:
+        search_tags = _prioritize_station_tags(search_tags)
+
     if timings is not None:
         timings.mark("tags")
 
-    # 検索クエリの決定
     search_query = None
-    if resolved_entities:
-        search_query = resolved_entities[0].get("matched_name", "")
-    elif feature_keywords:
+    if resolved_name and resolved_name not in GENERIC_FEATURE_KEYWORDS:
+        search_query = resolved_name
+    elif feature_keywords and not generic_only:
         search_query = " ".join(feature_keywords[:3])
-    elif expanded_tags:
+    elif expanded_tags and not generic_only:
         # class=value 形式の場合は値部分だけを使う
         search_query = expanded_tags[0].split("=", 1)[-1].replace("_", " ")
 
     candidates = []
     found_target = None
     status = "not_found"
+    overpass_meta = None
 
     if search_query:
         nominatim_result = nominatim_search(search_query, lat=lat, lon=lon)
@@ -641,11 +1070,21 @@ def build_geolocate_result(
 
     # Nominatim で見つからない場合は、現在地周辺を Overpass で検索する
     if found_target is None and lat is not None and lon is not None and search_tags:
-        overpass_candidates = overpass_search(lat, lon, search_tags)
+        overpass_candidates, overpass_meta = overpass_search_with_meta(
+            lat, lon, search_tags
+        )
         if timings is not None:
             timings.mark("overpass")
         if overpass_candidates:
-            candidates = rank_candidates(overpass_candidates, analysis, facing=facing)
+            if "駅" in feature_keywords:
+                overpass_candidates = _drop_bus_transport_candidates(
+                    overpass_candidates, question
+                )
+            if generic_profile:
+                overpass_candidates = _prefer_notable_candidates(overpass_candidates)
+            candidates = rank_candidates(
+                overpass_candidates, analysis, facing=facing, search_tags=search_tags
+            )
             found_target = candidates[0]
             status = "overpass_success"
 
@@ -653,9 +1092,12 @@ def build_geolocate_result(
         "status": status,
         "found_target": found_target,
         "candidates": candidates,
+        "ambiguity": detect_ambiguity(candidates),
         "analysis": analysis,
         "input_text": question,
         "search_tags": search_tags,
+        "top_results": top_results or [],
+        "overpass": overpass_meta,
     }
 
 
@@ -763,6 +1205,11 @@ def ask(request: AskRequest):
     log_record.update(
         status=geolocate_result.get("status"),
         found_target=(geolocate_result.get("found_target") or {}).get("name"),
+        ambiguous=bool(
+            (geolocate_result.get("ambiguity") or {}).get("is_ambiguous")
+        ),
+        search_tags=geolocate_result.get("search_tags"),
+        overpass=geolocate_result.get("overpass"),
         timings=timer.timings,
     )
     write_timings_log(log_record)
@@ -773,6 +1220,10 @@ def ask(request: AskRequest):
         "audio_path": audio_url,
         "analysis": analysis["analysis"],
         "found_target": geolocate_result.get("found_target"),
+        "ambiguity": geolocate_result.get("ambiguity"),
+        "search_tags": geolocate_result.get("search_tags") or [],
+        "top_results": analysis.get("top_results") or [],
+        "overpass": geolocate_result.get("overpass"),
     }
 
 

@@ -84,6 +84,8 @@ def test_ask_success(client, monkeypatch, fake_analysis, fake_nominatim):
     assert body["found_target"]["name"] == "スターバックス 渋谷店"
     assert body["found_target"]["distance_meters"] is not None
     assert body["found_target"]["vector_name"] in {"北", "北東", "東", "南東", "南", "南西", "西", "北西"}
+    # response_model が ambiguity を落とさないこと（P3）
+    assert body["ambiguity"]["is_ambiguous"] is False
 
     # build_geolocate_result が found_target を埋めた状態で LLM に渡っていること
     assert captured["geolocate_result"]["status"] == "geocode_success"

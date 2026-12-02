@@ -85,3 +85,64 @@ def test_analyze_and_search_dome(monkeypatch):
     assert analysis["feature_keywords"] == ["ドーム"]
     assert "leisure=stadium" in analysis["expanded_tags"]
     assert "expanded_keywords" in analysis
+
+
+# ==============================================================================
+# 1文字の地物クラス語（駅・城・塔）
+# ==============================================================================
+
+def test_split_ja_segments_keeps_single_char_station():
+    assert ss.split_ja_segments("この駅は何？") == ["駅"]
+
+
+def test_single_char_station_maps_to_railway_station():
+    result = ss.resolve_entities_and_keywords("この駅は何？")
+
+    assert result["feature_keywords"] == ["駅"]
+    assert "railway=station" in result["expanded_tags"]
+    assert "railway" in result["expanded_keywords"]
+
+
+def test_single_char_castle_maps_to_historic_castle():
+    result = ss.resolve_entities_and_keywords("この城は何？")
+
+    assert result["feature_keywords"] == ["城"]
+    assert "historic=castle" in result["expanded_tags"]
+
+
+# ==============================================================================
+# 「院」で終わる教育・医療施設（寺社と誤判定しない）
+# ==============================================================================
+
+def test_hospital_ending_with_in_is_hospital():
+    result = ss.resolve_entities_and_keywords("富山赤十字病院")
+
+    assert "amenity=hospital" in result["expanded_tags"]
+    assert "amenity=place_of_worship" not in result["expanded_tags"]
+
+
+def test_clinic_ending_with_in_is_hospital():
+    result = ss.resolve_entities_and_keywords("山田医院")
+
+    assert "amenity=hospital" in result["expanded_tags"]
+    assert "amenity=place_of_worship" not in result["expanded_tags"]
+
+
+def test_gakuin_is_school():
+    result = ss.resolve_entities_and_keywords("青山学院")
+
+    assert "amenity=school" in result["expanded_tags"]
+    assert "amenity=place_of_worship" not in result["expanded_tags"]
+
+
+def test_daigakuin_is_university():
+    result = ss.resolve_entities_and_keywords("工学研究科大学院")
+
+    assert "amenity=university" in result["expanded_tags"]
+    assert "amenity=place_of_worship" not in result["expanded_tags"]
+
+
+def test_temple_ending_with_in_still_place_of_worship():
+    result = ss.resolve_entities_and_keywords("三千院")
+
+    assert "amenity=place_of_worship" in result["expanded_tags"]

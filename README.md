@@ -23,6 +23,11 @@ frontend/
   src/components/ChatPanel.vue  質問入力・音声入力・回答音声の再生
   src/composables/              Geolocation / DeviceOrientation / 音声認識
   src/services/api.ts           バックエンド API クライアント
+landmark_test/
+  build_landmarks.py            全国のランドマークリスト生成
+  run_test.py                   ランドマーク判定テスト実行
+  analyze.py                    正解率・速度の集計レポート
+  README.md                     実行方法と判定仕様の要約
 ```
 
 ## セットアップ
@@ -228,7 +233,13 @@ python -m pytest
 cd frontend
 npm test          # vitest run
 npm run type-check
+
+# ランドマーク判定テスト（単体テスト）
+cd backend
+python -m pytest ../landmark_test/tests -q
 ```
+
+ランドマーク判定テストの実行方法は `landmark_test/README.md` を参照してください。
 
 ## 環境変数
 

@@ -5,6 +5,8 @@ import main
 
 
 class FakeResponse:
+    status_code = 200
+
     def __init__(self, payload):
         self.payload = payload
 
@@ -188,6 +190,50 @@ def test_overpass_uses_osm_headers(monkeypatch):
     assert "example.com" not in captured["headers"]["User-Agent"]
 
 
+def test_overpass_with_meta_records_diagnostics_and_cache(monkeypatch):
+    payload = {
+        "elements": [
+            {
+                "type": "node",
+                "lat": 35.0,
+                "lon": 139.0,
+                "tags": {"amenity": "cafe", "name": "Cafe"},
+            }
+        ]
+    }
+    calls = []
+
+    def fake_post(url, data=None, headers=None, timeout=None):
+        calls.append(url)
+        return FakeResponse(payload)
+
+    monkeypatch.setattr(main, "OVERPASS_ENDPOINTS", ["http://test/api"])
+    monkeypatch.setattr(main, "_OVERPASS_PREFERRED_ENDPOINT", 0)
+    monkeypatch.setattr(main, "_OVERPASS_CACHE", {})
+    monkeypatch.setattr(main, "OVERPASS_CACHE_TTL_SEC", 60)
+    monkeypatch.setattr(main.requests, "post", fake_post)
+
+    candidates, meta = main.overpass_search_with_meta(
+        35.0, 139.0, ["amenity=cafe"], use_cache=True, sticky=False
+    )
+
+    assert candidates[0]["name"] == "Cafe"
+    assert meta["endpoint"] == "http://test/api"
+    assert meta["status_code"] == 200
+    assert meta["element_count"] == 1
+    assert meta["cache_hit"] is False
+    assert meta["elapsed_ms"] >= 0
+    assert len(meta["attempts"]) == 1
+
+    # 2回目は同じ地点・タグなのでキャッシュから返る
+    candidates2, meta2 = main.overpass_search_with_meta(
+        35.0, 139.0, ["amenity=cafe"], use_cache=True, sticky=False
+    )
+    assert candidates2[0]["name"] == "Cafe"
+    assert meta2["cache_hit"] is True
+    assert len(calls) == 1
+
+
 # ==============================================================================
 # rank_candidates
 # ==============================================================================
@@ -244,6 +290,49 @@ def test_rank_candidates_without_direction_is_neutral():
     assert all(c["direction_score"] == 0.5 for c in ranked)
 
 
+def test_rank_candidates_uses_search_tags():
+    """expanded_tags が空でも、実際に Overpass へ渡した search_tags で一致評価する。"""
+    analysis = {"directions": [], "expanded_tags": [], "feature_keywords": []}
+    candidates = [
+        {
+            "name": "駅",
+            "bearing": 0,
+            "distance_meters": 100,
+            "tags": {"railway": "station"},
+        },
+        {
+            "name": "カフェ",
+            "bearing": 0,
+            "distance_meters": 100,
+            "tags": {"amenity": "cafe"},
+        },
+    ]
+
+    ranked = main.rank_candidates(
+        candidates, analysis, search_tags=["railway=station", "public_transport=station"]
+    )
+
+    assert ranked[0]["name"] == "駅"
+    assert ranked[0]["tag_score"] == 1.0
+    assert ranked[1]["tag_score"] == 0.0
+
+
+def test_rank_candidates_uses_facing_as_soft_prior():
+    """方向表現が無くても facing に近い候補をわずかに優先する。"""
+    analysis = {"directions": [], "expanded_tags": [], "feature_keywords": []}
+    candidates = [
+        _candidate("北", bearing=0, distance=100),
+        _candidate("南", bearing=180, distance=100),
+    ]
+
+    ranked = main.rank_candidates(candidates, analysis, facing="north")
+
+    assert ranked[0]["name"] == "北"
+    assert ranked[0]["direction_score"] > ranked[1]["direction_score"]
+    assert ranked[1]["direction_score"] == 0.0
+
+
+
 # ==============================================================================
 # build_geolocate_result の Overpass フォールバック
 # ==============================================================================
@@ -255,9 +344,11 @@ def test_build_geolocate_result_falls_back_to_overpass(monkeypatch):
         _candidate("カフェB", bearing=45, distance=120),
         _candidate("カフェA", bearing=315, distance=80),
     ]
-    monkeypatch.setattr(
-        main, "overpass_search", lambda lat, lon, tags: overpass_candidates
-    )
+
+    def fake_overpass_search(lat, lon, tags, **kwargs):
+        return overpass_candidates, {"endpoint": "test"}
+
+    monkeypatch.setattr(main, "overpass_search_with_meta", fake_overpass_search)
 
     analysis = {
         "resolved_entities": [],
@@ -282,7 +373,7 @@ def test_build_geolocate_result_no_overpass_without_location(monkeypatch):
     def fail(*args, **kwargs):  # pragma: no cover
         raise AssertionError("位置情報が無い場合は Overpass を呼ばない")
 
-    monkeypatch.setattr(main, "overpass_search", fail)
+    monkeypatch.setattr(main, "overpass_search_with_meta", fail)
 
     analysis = {
         "resolved_entities": [],

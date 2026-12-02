@@ -124,18 +124,18 @@ def test_build_geolocate_result_uses_merged_tags(monkeypatch):
     monkeypatch.setattr(main, "nominatim_search", lambda *a, **k: None)
     captured = {}
 
-    def fake_overpass_search(lat, lon, tags):
+    def fake_overpass_search(lat, lon, tags, **kwargs):
         captured["tags"] = tags
-        return [{
+        return ([{
             "name": "タワーA",
             "latitude": lat,
             "longitude": lon,
             "bearing": 0,
             "distance_meters": 100,
             "tags": {"man_made": "tower"},
-        }]
+        }], {"endpoint": "test"})
 
-    monkeypatch.setattr(main, "overpass_search", fake_overpass_search)
+    monkeypatch.setattr(main, "overpass_search_with_meta", fake_overpass_search)
 
     analysis = {
         "resolved_entities": [],
@@ -154,3 +154,334 @@ def test_build_geolocate_result_uses_merged_tags(monkeypatch):
     assert "man_made=tower" in captured["tags"]
     assert "building=office" in captured["tags"]
     assert result["search_tags"] == captured["tags"]
+
+
+# ==============================================================================
+# クラス語プロファイル
+# ==============================================================================
+
+def test_generic_search_profile_for_building_uses_building_yes():
+    """「建物」は feature_keywords から落ちても質問文から補完する。"""
+    assert main._generic_search_profile([], "この建物は何？") == ["building=yes"]
+
+
+def test_generic_search_profile_for_retail():
+    tags = main._generic_search_profile(["商業施設"], "この商業施設は何？")
+    assert "building=retail" in tags
+    assert "building=yes" in tags
+
+
+def test_generic_search_profile_for_worship():
+    tags = main._generic_search_profile(["神社"], "この神社は何？")
+    assert tags[0] == "amenity=place_of_worship"
+    assert "building=shrine" in tags
+
+
+def test_generic_search_profile_none_for_station():
+    assert main._generic_search_profile(["駅"], "この駅は何？") is None
+
+
+def test_generic_search_profile_for_hospital_prioritizes_amenity():
+    tags = main._generic_search_profile(["病院"], "この病院は何？")
+    assert tags[0] == "amenity=hospital"
+    assert "building=hospital" in tags
+
+
+def test_generic_search_profile_for_school_prioritizes_building():
+    tags = main._generic_search_profile(["学校"], "この学校は何？")
+    assert tags[0] == "building=school"
+    assert "amenity=school" in tags
+
+
+def test_generic_search_profile_for_library():
+    tags = main._generic_search_profile(["図書館"], "この図書館は何？")
+    assert tags[0] == "amenity=library"
+
+
+def test_generic_search_profile_for_public_building():
+    tags = main._generic_search_profile(["公共施設"], "この公共施設は何？")
+    assert tags[0] == "building=public"
+
+
+def test_generic_keywords_include_library_and_public():
+    assert {"図書館", "公共施設"} <= main.GENERIC_FEATURE_KEYWORDS
+
+
+def test_prefer_notable_candidates_prefers_wikidata():
+    candidates = [
+        {"name": "名称不明の施設", "tags": {"building": "yes"}},
+        {"name": "有名な建物", "tags": {"building": "yes", "wikidata": "Q1"}},
+    ]
+    filtered = main._prefer_notable_candidates(candidates)
+    assert [c["name"] for c in filtered] == ["有名な建物"]
+
+
+def test_prefer_notable_candidates_falls_back_to_named():
+    candidates = [
+        {"name": "名称不明の施設", "tags": {"building": "yes"}},
+        {"name": "商店", "tags": {"building": "yes", "name": "商店"}},
+    ]
+    filtered = main._prefer_notable_candidates(candidates)
+    assert [c["name"] for c in filtered] == ["商店"]
+
+
+def test_prefer_notable_candidates_falls_back_to_all():
+    candidates = [{"name": "名称不明の施設", "tags": {"building": "yes"}}]
+    assert main._prefer_notable_candidates(candidates) == candidates
+
+
+def test_prioritize_station_tags_puts_station_first():
+    tags = [
+        "railway=station",
+        "railway=tram_stop",
+        "railway=halt",
+        "public_transport=station",
+        "office=transport",
+    ]
+    assert main._prioritize_station_tags(tags) == [
+        "railway=station",
+        "public_transport=station",
+        "railway=halt",
+        "railway=tram_stop",
+        "office=transport",
+    ]
+
+
+def test_drop_bus_transport_candidates_removes_bus_station():
+    """「駅」質問では、駅本体より近いバスターミナルを除外する（lm-059 の回帰）。"""
+    candidates = [
+        {
+            "name": "宮崎駅バスセンター",
+            "distance_meters": 71,
+            "tags": {"amenity": "bus_station", "public_transport": "station"},
+        },
+        {
+            "name": "宮崎駅",
+            "distance_meters": 125,
+            "tags": {"railway": "station", "public_transport": "station"},
+        },
+    ]
+    filtered = main._drop_bus_transport_candidates(candidates, "この駅は何？")
+    assert [c["name"] for c in filtered] == ["宮崎駅"]
+
+
+def test_drop_bus_transport_candidates_removes_bus_stop():
+    candidates = [
+        {"name": "バス停", "tags": {"highway": "bus_stop"}},
+        {"name": "駅", "tags": {"railway": "station"}},
+    ]
+    filtered = main._drop_bus_transport_candidates(candidates, "正面の駅は？")
+    assert [c["name"] for c in filtered] == ["駅"]
+
+
+def test_drop_bus_transport_candidates_keeps_bus_when_requested():
+    candidates = [
+        {"name": "宮崎駅バスセンター", "tags": {"amenity": "bus_station"}},
+        {"name": "宮崎駅", "tags": {"railway": "station"}},
+    ]
+    assert main._drop_bus_transport_candidates(candidates, "バス停はどこ？") == candidates
+
+
+def test_drop_bus_transport_candidates_keeps_bus_without_railway():
+    candidates = [{"name": "バスセンター", "tags": {"amenity": "bus_station"}}]
+    assert main._drop_bus_transport_candidates(candidates, "この駅は？") == candidates
+
+
+def test_build_geolocate_result_generic_building_filters_unnamed(monkeypatch):
+    monkeypatch.setattr(main, "nominatim_search", lambda *a, **k: None)
+    captured = {}
+
+    def fake_overpass_search(lat, lon, tags, **kwargs):
+        captured["tags"] = tags
+        return ([
+            {
+                "name": "名称不明の施設",
+                "latitude": lat,
+                "longitude": lon,
+                "bearing": 0,
+                "distance_meters": 10,
+                "tags": {"building": "yes"},
+            },
+            {
+                "name": "市役所",
+                "latitude": lat,
+                "longitude": lon,
+                "bearing": 0,
+                "distance_meters": 200,
+                "tags": {"building": "yes", "wikidata": "Q1", "name": "市役所"},
+            },
+        ], {"endpoint": "test"})
+
+    monkeypatch.setattr(main, "overpass_search_with_meta", fake_overpass_search)
+
+    analysis = {
+        "resolved_entities": [],
+        "expanded_tags": [],
+        "feature_keywords": [],
+        "directions": [],
+    }
+    result = main.build_geolocate_result(
+        "この建物は何？", analysis, lat=35.0, lon=139.0
+    )
+
+    assert captured["tags"] == ["building=yes"]
+    assert result["found_target"]["name"] == "市役所"
+
+
+def test_build_geolocate_result_skips_nominatim_for_retail(monkeypatch):
+    called = {"nominatim": False}
+
+    def fake_nominatim(*a, **k):
+        called["nominatim"] = True
+        return None
+
+    monkeypatch.setattr(main, "nominatim_search", fake_nominatim)
+    monkeypatch.setattr(
+        main,
+        "overpass_search_with_meta",
+        lambda lat, lon, tags, **kwargs: ([], {"endpoint": "test"}),
+    )
+
+    analysis = {
+        "resolved_entities": [],
+        "expanded_tags": [],
+        "feature_keywords": ["商業施設"],
+        "directions": [],
+    }
+    main.build_geolocate_result(
+        "この商業施設は何？", analysis, lat=35.0, lon=139.0
+    )
+
+    assert called["nominatim"] is False
+
+
+# ==============================================================================
+# 同クラス密集時の曖昧判定（P3）
+# ==============================================================================
+
+def _cand(name, distance, score, osm_class="tourism", osm_type="attraction",
+          vector_name="north"):
+    return {
+        "name": name,
+        "distance_meters": distance,
+        "score": score,
+        "osm_class": osm_class,
+        "osm_type": osm_type,
+        "vector_name": vector_name,
+    }
+
+
+def test_detect_ambiguity_flags_same_class_nearby():
+    candidates = [
+        _cand("Indian rhinoceros", 38, 0.908),
+        _cand("Chital deer", 118, 0.905),
+    ]
+    result = main.detect_ambiguity(candidates)
+
+    assert result["is_ambiguous"] is True
+    assert [c["name"] for c in result["candidates"]] == [
+        "Indian rhinoceros",
+        "Chital deer",
+    ]
+
+
+def test_detect_ambiguity_ignores_score_gap():
+    candidates = [
+        _cand("A", 38, 0.908),
+        _cand("B", 100, 0.700),
+    ]
+    assert main.detect_ambiguity(candidates)["is_ambiguous"] is False
+
+
+def test_detect_ambiguity_ignores_distance_gap():
+    candidates = [
+        _cand("A", 38, 0.908),
+        _cand("B", 400, 0.905),
+    ]
+    assert main.detect_ambiguity(candidates)["is_ambiguous"] is False
+
+
+def test_detect_ambiguity_ignores_different_class():
+    candidates = [
+        _cand("A", 92, 0.929, osm_class="railway", osm_type="station"),
+        _cand("B", 94, 0.891, osm_class="railway", osm_type="halt"),
+    ]
+    assert main.detect_ambiguity(candidates)["is_ambiguous"] is False
+
+
+def test_detect_ambiguity_merges_same_name_and_promotes_next():
+    """同名2件をまとめ、3番目に隠れていた正解を候補に出す（lm-031 の回帰）。"""
+    candidates = [
+        _cand("秋葉古道", 106, 0.899, vector_name="east"),
+        _cand("秋葉古道", 40, 0.897, vector_name="north"),
+        _cand("片倉南原お堂の桜", 173, 0.868, vector_name="southeast"),
+    ]
+    result = main.detect_ambiguity(candidates)
+
+    assert result["is_ambiguous"] is True
+    assert [c["name"] for c in result["candidates"]] == [
+        "秋葉古道",
+        "片倉南原お堂の桜",
+    ]
+
+
+def test_detect_ambiguity_single_distinct_candidate():
+    candidates = [
+        _cand("秋葉古道", 106, 0.899),
+        _cand("秋葉古道", 40, 0.897),
+    ]
+    assert main.detect_ambiguity(candidates)["is_ambiguous"] is False
+
+
+def test_detect_ambiguity_skips_unnamed_candidates():
+    candidates = [
+        _cand("", 10, 0.9),
+        _cand("A", 20, 0.9),
+    ]
+    assert main.detect_ambiguity(candidates)["is_ambiguous"] is False
+
+
+def test_build_geolocate_result_includes_ambiguity(monkeypatch):
+    monkeypatch.setattr(main, "nominatim_search", lambda *a, **k: None)
+
+    def fake_overpass_search(lat, lon, tags, **kwargs):
+        return ([
+            {
+                "name": "アイファー（爬虫類生態館）",
+                "latitude": lat,
+                "longitude": lon,
+                "bearing": 30,
+                "distance_meters": 66,
+                "osm_class": "tourism",
+                "osm_type": "attraction",
+                "tags": {"tourism": "attraction", "name": "アイファー（爬虫類生態館）"},
+            },
+            {
+                "name": "サイ舎",
+                "latitude": lat,
+                "longitude": lon,
+                "bearing": 40,
+                "distance_meters": 13,
+                "osm_class": "tourism",
+                "osm_type": "attraction",
+                "tags": {"tourism": "attraction", "name": "サイ舎"},
+            },
+        ], {"endpoint": "test"})
+
+    monkeypatch.setattr(main, "overpass_search_with_meta", fake_overpass_search)
+
+    analysis = {
+        "resolved_entities": [],
+        "expanded_tags": [],
+        "feature_keywords": [],
+        "directions": [],
+    }
+    result = main.build_geolocate_result(
+        "この建物は何？", analysis, lat=35.0, lon=139.0
+    )
+
+    assert result["ambiguity"]["is_ambiguous"] is True
+    assert len(result["ambiguity"]["candidates"]) == 2
+    # 採点対象（found_target）は従来どおり先頭候補のまま
+    assert result["found_target"] is result["candidates"][0]
+

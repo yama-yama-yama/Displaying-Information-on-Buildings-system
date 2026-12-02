@@ -73,12 +73,53 @@ SYSTEM_PROMPT = """あなたは屋外ナビゲーションアシスタントで�
 以下の情報をもとに、ユーザーの質問に対して日本語で簡潔かつ親しみやすく回答してください。
 
 【回答のルール】
+- 【特定された建物】に書かれている名称だけを、特定できた建物として扱ってください。
 - 建物名や目的の施設が分かっている場合は、まずそれを明示してください。
+- 建物を特定できなかった場合は、距離や方角を推測しないでください。「特定できませんでした」と伝え、看板・駅名標・地図アプリで確認するよう促してください。
 - 現在地からの方角とおよその距離を、ユーザーがイメージしやすい言葉で伝えてください。
+- 方角は「北・北東・東・南東・南・南西・西・北西」のいずれかを使い、「北西北」のような不自然な表現は避けてください。
 - 周辺の目印（交差点、駅、看板、他の店舗など）が分かれば加えてください。
+- 【地図データ上の参考情報】は地図の登録内容であり、最新とは限りません。現在の事実として断言せず、「地図データ上は」「登録上は」と出典を明示するか、必要がなければ触れないでください。
+- 参考情報に無い営業時間・料金・定休日・階数・電話番号を推測して書かないでください。
+- 公式サイトなどで確認できた場合だけ、その旨を添えて補足してください。
 - 不確かな情報は「おそらく」「〜の可能性があります」などとし、誤った確信を持って伝えないでください。
+- 【候補が複数あります】がある場合は、先頭の候補に断定せず、「〜と〜があります」のように複数を示して、看板・現地表示・地図アプリで確認するよう促してください。
 - 回答は 3〜5 文程度にまとめ、長すぎないようにしてください。
 """
+
+# 変動しやすい OSM タグ。回答では「現在の事実」として断言させない。
+# これらは【地図データ上の参考情報】ブロックに分離する。
+REFERENCE_TAG_LABELS = (
+    ("opening_hours", "営業時間"),
+    ("charge", "料金"),
+    ("fee", "料金の有無"),
+    ("phone", "電話"),
+    ("contact:phone", "電話"),
+    ("building:levels", "階数"),
+    ("height", "高さ"),
+    ("check_date", "地図データの確認日"),
+    ("survey:date", "地図データの調査日"),
+    ("branch", "支店・拠点名"),
+)
+REFERENCE_TAG_KEYS = {key for key, _ in REFERENCE_TAG_LABELS}
+
+# 編集者のメモであり、事実の根拠にしないタグ。プロンプトに含めない。
+DROPPED_TAG_KEYS = {"note", "description", "fixme", "FIXME"}
+# 名称は【特定された建物】に表示済みなので、タグの重複出力を避ける。
+REDUNDANT_TAG_KEYS = {"name", "name:ja"}
+
+# 曖昧表示で方角を日本語にするための対応表。
+CARDINAL_JA = {
+    "north": "北",
+    "northeast": "北東",
+    "east": "東",
+    "southeast": "南東",
+    "south": "南",
+    "southwest": "南西",
+    "west": "西",
+    "northwest": "北西",
+}
+
 
 
 def load_gemini_api_key(path=DEFAULT_API_KEY_PATH):
@@ -250,6 +291,45 @@ def get_llm_info(path=DEFAULT_API_KEY_PATH):
     }
 
 
+def _split_found_tags(tags):
+    """found_target のタグを (安定情報, 参考情報) に分ける。
+
+    参考情報は営業時間・料金・階数など変動しやすい値。
+    編集メモ（note など）は事実の根拠にしないため、どちらにも入れない。
+    """
+    stable = {}
+    reference = {}
+    for key, value in (tags or {}).items():
+        if value in (None, ""):
+            continue
+        if key in DROPPED_TAG_KEYS:
+            continue
+        if key in REDUNDANT_TAG_KEYS:
+            continue
+        if key in REFERENCE_TAG_KEYS:
+            reference[key] = value
+        else:
+            stable[key] = value
+    return stable, reference
+
+
+def _reference_items(found):
+    """参考情報ブロックに出す (ラベル, 値) を、重複を除いて返す。"""
+    tags = found.get("tags") or {}
+    items: dict[str, object] = {}
+    for key, label in REFERENCE_TAG_LABELS:
+        value = tags.get(key)
+        if value not in (None, ""):
+            items.setdefault(label, value)
+
+    # タグに無い場合だけ found 直下の値を使う（旧形式の後方互換）
+    if "階数" not in items and found.get("building_levels"):
+        items["階数"] = found["building_levels"]
+    if "高さ" not in items and found.get("height"):
+        items["高さ"] = found["height"]
+    return list(items.items())
+
+
 def build_prompt(geolocate_result, question, current_location=None, facing=None):
     """
     ジオロケーション結果と質問から LLM へのプロンプトを構築する。
@@ -258,15 +338,20 @@ def build_prompt(geolocate_result, question, current_location=None, facing=None)
     analysis = res.get("analysis", {})
     target = analysis.get("target_attribute", {})
 
+    is_success = res.get("status") in ("geocode_success", "success", "overpass_success")
+    ambiguity = res.get("ambiguity") or {}
+    is_ambiguous = bool(ambiguity.get("is_ambiguous"))
     result_block = ""
-    if res.get("status") in ("geocode_success", "success", "overpass_success"):
+    reference_block = ""
+    if is_success:
         # main.py の build_geolocate_result は "found_target" を返す。
         # 旧 geolocate_step_serch_v2 形式の "result" も後方互換で受け付ける。
         found = res.get("found_target") or res.get("result") or {}
         bearing = found.get("bearing")
         bearing_suffix = f" ({bearing}°)" if bearing is not None else ""
+        heading = "【特定された建物（暫定）】" if is_ambiguous else "【特定された建物】"
         result_block = (
-            f"【特定された建物】\n"
+            f"{heading}\n"
             f"- 名称: {found.get('name', '不明')}\n"
             f"- 座標: 緯度 {found.get('latitude', '不明')}, 経度 {found.get('longitude', '不明')}\n"
             f"- OSM属性: class={found.get('osm_class', '不明')}, type={found.get('osm_type', '不明')}\n"
@@ -275,25 +360,52 @@ def build_prompt(geolocate_result, question, current_location=None, facing=None)
         )
         if found.get("display_name"):
             result_block += f"- 住所/表示名: {found['display_name']}\n"
-        tags = found.get("tags")
-        if tags:
-            result_block += f"- 付加タグ: {json.dumps(tags, ensure_ascii=False)}\n"
-        for extra_key, extra_label in (
-            ("height", "高さ"),
-            ("building_levels", "階数"),
-            ("start_date", "竣工年/建造年"),
-        ):
-            val = found.get(extra_key)
-            if val:
-                result_block += f"- {extra_label}: {val}\n"
+        stable_tags, _ = _split_found_tags(found.get("tags"))
+        if stable_tags:
+            result_block += (
+                f"- その他のOSMタグ: {json.dumps(stable_tags, ensure_ascii=False)}\n"
+            )
+        start_date = (
+            found.get("start_date")
+            or (found.get("tags") or {}).get("start_date")
+            or (found.get("tags") or {}).get("year")
+        )
+        if start_date:
+            result_block += f"- 竣工年/建造年: {start_date}\n"
+
+        reference_items = _reference_items(found)
+        if reference_items:
+            reference_block = "【地図データ上の参考情報（変更されている可能性あり）】\n"
+            for label, value in reference_items:
+                reference_block += f"- {label}: {value}\n"
     else:
-        result_block = "【特定された建物】\n情報が不足しており、建物を特定できませんでした。\n"
+        result_block = (
+            "【特定された建物】\n"
+            "情報が不足しており、建物を特定できませんでした。\n"
+            "距離や方角を推測せず、その旨を伝えてください。\n"
+        )
 
     location_block = ""
     if current_location:
         location_block += f"- 現在地: 緯度 {current_location[0]}, 経度 {current_location[1]}\n"
     if facing:
         location_block += f"- 進行方向/向いている方角: {facing}\n"
+
+    ambiguity_block = ""
+    if is_ambiguous:
+        ambiguity_block = (
+            "【候補が複数あります】\n"
+            "同じ種類の候補が近くに複数あります。先頭の候補に断定しないでください。\n"
+        )
+        for i, item in enumerate(ambiguity.get("candidates") or [], 1):
+            distance = item.get("distance_meters")
+            distance_text = f"約{distance}m" if distance is not None else "距離不明"
+            direction = CARDINAL_JA.get(
+                str(item.get("vector_name")), item.get("vector_name") or "方角不明"
+            )
+            ambiguity_block += (
+                f"{i}. {item.get('name', '不明')}（{direction}、{distance_text}）\n"
+            )
 
     candidate_block = ""
     candidates = res.get("candidates")
@@ -309,6 +421,8 @@ def build_prompt(geolocate_result, question, current_location=None, facing=None)
     prompt = (
         f"{SYSTEM_PROMPT}\n\n"
         f"{result_block}\n"
+        f"{reference_block}\n"
+        f"{ambiguity_block}\n"
         f"{candidate_block}\n"
         f"{location_block}\n"
         f"【ユーザーの質問】\n{question}\n\n"

@@ -101,6 +101,111 @@ def test_build_prompt_empty_result():
     assert "情報が不足" in prompt
 
 
+def test_build_prompt_separates_volatile_tags_into_reference_block():
+    """営業時間・料金・階数・電話は「参考情報」に分離し、断言させない。"""
+    result = _geolocate_result("overpass_success")
+    result["found_target"]["tags"] = {
+        "name": "東京タワー",
+        "name:ja": "東京タワー",
+        "tourism": "attraction",
+        "wikidata": "Q185582",
+        "start_date": "1958",
+        "opening_hours": "Mo-Su 09:00-22:00",
+        "charge": "1200 JPY",
+        "building:levels": "16",
+        "phone": "+81-3-3333-3333",
+        "note": "編集者のメモ",
+    }
+
+    prompt = llm_qa.build_prompt(result, "あの塔は何？")
+
+    assert "【地図データ上の参考情報（変更されている可能性あり）】" in prompt
+    for line in (
+        "- 営業時間: Mo-Su 09:00-22:00",
+        "- 料金: 1200 JPY",
+        "- 階数: 16",
+        "- 電話: +81-3-3333-3333",
+    ):
+        assert line in prompt
+
+    # 安定情報は【特定された建物】側のタグに残る
+    stable_line = next(
+        line for line in prompt.splitlines() if line.startswith("- その他のOSMタグ:")
+    )
+    assert "wikidata" in stable_line
+    assert "tourism" in stable_line
+    # 参考情報は安定情報ブロックに混ざらない
+    assert "opening_hours" not in stable_line
+    assert "building:levels" not in stable_line
+
+    # 竣工年は安定情報として残る
+    assert "- 竣工年/建造年: 1958" in prompt
+    # 編集メモはプロンプトに出さない
+    assert "編集者のメモ" not in prompt
+    # 名称の重複出力を避ける
+    assert '"name":' not in stable_line
+
+
+def test_build_prompt_reference_block_only_when_success():
+    prompt = llm_qa.build_prompt({"status": "not_found"}, "どこ？")
+    assert "【地図データ上の参考情報（変更されている可能性あり）】" not in prompt
+
+
+def test_build_prompt_instructs_not_to_assert_reference_values():
+    """参考情報を現在の事実として断言しないよう、システムプロンプトで指示する。"""
+    prompt = llm_qa.build_prompt(_geolocate_result("overpass_success"), "何時まで？")
+    assert "現在の事実として断言せず" in prompt
+    assert "推測して書かないでください" in prompt
+
+
+def test_build_prompt_includes_ambiguity_block():
+    """曖昧なときは候補を複数示し、断定しないよう指示する（P3）。"""
+    ambiguity = {
+        "is_ambiguous": True,
+        "distance_threshold_m": 120,
+        "score_threshold": 0.06,
+        "candidates": [
+            {
+                "name": "アイファー（爬虫類生態館）",
+                "distance_meters": 66,
+                "vector_name": "northeast",
+                "score": 0.932,
+            },
+            {
+                "name": "サイ舎",
+                "distance_meters": 13,
+                "vector_name": "north",
+                "score": 0.906,
+            },
+        ],
+    }
+    prompt = llm_qa.build_prompt(
+        _geolocate_result("overpass_success", ambiguity=ambiguity), "この観光名所は何？"
+    )
+
+    assert "【特定された建物（暫定）】" in prompt
+    assert "【候補が複数あります】" in prompt
+    assert "アイファー（爬虫類生態館）（北東、約66m）" in prompt
+    assert "サイ舎（北、約13m）" in prompt
+    assert "先頭の候補に断定しないでください" in prompt
+
+
+def test_build_prompt_omits_ambiguity_block_when_not_ambiguous():
+    result = _geolocate_result(
+        "overpass_success", ambiguity={"is_ambiguous": False, "candidates": []}
+    )
+    prompt = llm_qa.build_prompt(result, "この観光名所は何？")
+
+    assert "【候補が複数あります】\n同じ種類の候補" not in prompt
+    assert "【特定された建物（暫定）】" not in prompt
+    assert "【特定された建物】" in prompt
+
+
+def test_system_prompt_has_ambiguity_rule():
+    assert "【候補が複数あります】がある場合は" in llm_qa.SYSTEM_PROMPT
+
+
+
 # ==============================================================================
 # load_gemini_api_key
 # ==============================================================================

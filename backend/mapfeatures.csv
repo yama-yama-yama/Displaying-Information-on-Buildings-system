@@ -909,3 +909,13 @@ office,union
 office,university
 office,visa
 office,water_utility
+public_transport,platform
+public_transport,station
+railway,halt
+railway,station
+railway,subway_entrance
+railway,tram_stop
+tourism,attraction
+tourism,hotel
+tourism,museum
+tourism,viewpoint

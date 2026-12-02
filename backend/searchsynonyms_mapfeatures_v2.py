@@ -390,6 +390,14 @@ BUILTIN_ENTITY_MAP = {
 
 # 接尾辞・単語末尾からの地物カテゴリ推定ルール
 SUFFIX_RULES = [
+    # 教育・医療を寺社より先に判定する。
+    # 「学院」「大学院」は末尾が「院」、「病院」「医院」も末尾が「院」のため、
+    # 寺社ルールを先にすると `amenity=place_of_worship` に誤解決される。
+    (r".*?(?:大学|大|大学院|短期大学|短大)$", "amenity", "university", ["university", "college"]),
+    (r".*?(?:高校|高等学校|中学|中学校|小学校|学校|校|学園|学院|予備校)$", "amenity", "school", ["school", "college"]),
+    (r".*?(?:幼稚園|保育園|こども園)$", "amenity", "kindergarten", ["kindergarten"]),
+    (r".*?(?:病院|医院|クリニック|診療所|眼科|歯科|内科|皮膚科|整形外科|耳鼻科)$", "amenity", "hospital", ["hospital", "clinic", "doctors"]),
+    (r".*?(?:薬局|ドラッグストア)$", "amenity", "pharmacy", ["pharmacy", "chemist"]),
     # 寺社・宗教
     (r".*?(?:神社|神宮|大社|八幡宮|天満宮|稲荷)$", "amenity", "place_of_worship", ["place_of_worship", "shrine", "historic"]),
     (r".*?(?:寺|院|大師|薬師)$", "amenity", "place_of_worship", ["place_of_worship", "temple", "historic"]),
@@ -398,16 +406,10 @@ SUFFIX_RULES = [
     (r".*?(?:タワー|塔)$", "man_made", "tower", ["tower", "viewpoint", "attraction"]),
     (r".*?(?:城|城跡|城址)$", "historic", "castle", ["castle", "historic", "attraction"]),
     # 交通
-    (r".*?(?:駅|駅前|停留所|ターミナル|バスターミナル)$", "amenity", "bus_station", ["station", "bus_station", "subway_entrance", "platform"]),
+    (r".*?(?:駅)$", "railway", "station", ["railway", "station", "public_transport", "halt", "tram_stop"]),
+    (r".*?(?:駅前|停留所|ターミナル|バスターミナル)$", "amenity", "bus_station", ["station", "bus_station", "subway_entrance", "platform"]),
     (r".*?(?:空港|飛行場)$", "aeroway", "aerodrome", ["aerodrome", "terminal", "gate"]),
     (r".*?(?:港|フェリー乗り場|フェリーターミナル)$", "amenity", "ferry_terminal", ["ferry_terminal", "harbour"]),
-    # 教育
-    (r".*?(?:大学|大|大学院|短期大学|短大)$", "amenity", "university", ["university", "college"]),
-    (r".*?(?:高校|高等学校|中学|中学校|小学校|学校|校|学園|予備校)$", "amenity", "school", ["school", "college"]),
-    (r".*?(?:幼稚園|保育園|こども園)$", "amenity", "kindergarten", ["kindergarten"]),
-    # 医療
-    (r".*?(?:病院|医院|クリニック|診療所|眼科|歯科|内科|皮膚科|整形外科|耳鼻科)$", "amenity", "hospital", ["hospital", "clinic", "doctors"]),
-    (r".*?(?:薬局|ドラッグストア)$", "amenity", "pharmacy", ["pharmacy", "chemist"]),
     # 公共・行政
     (r".*?(?:役所|区役所|市役所|町役場|村役場|都庁|県庁|市庁舎)$", "amenity", "townhall", ["townhall", "courthouse"]),
     (r".*?(?:郵便局|ゆうちょ)$", "amenity", "post_office", ["post_office"]),
@@ -463,6 +465,10 @@ JA_STOPWORDS = {
 }
 
 
+# 1文字でも地物として有効な語（「駅」「城」「塔」など）
+SINGLE_CHAR_KEYWORDS = {"駅", "城", "塔", "港", "寺", "院", "湖", "山", "川"}
+
+
 def split_ja_segments(text):
     """
     助詞で日本語文を区切り、ストップワード・属性語を除いた語のリストを返す。
@@ -479,7 +485,7 @@ def split_ja_segments(text):
         for seg in _PARTICLE_RE.split(chunk):
             seg = seg.strip()
             if (
-                len(seg) >= 2
+                (len(seg) >= 2 or seg in SINGLE_CHAR_KEYWORDS)
                 and seg not in JA_STOPWORDS
                 and seg not in MEASURE_WORDS
             ):

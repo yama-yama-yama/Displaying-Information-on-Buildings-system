@@ -105,6 +105,38 @@ class AskRequest(BaseModel):
     longitude: Optional[float] = Field(None, description="現在地の経度")
     facing: Optional[str] = Field(None, description="向いている方角")
     generate_audio: bool = Field(False, description="回答音声を生成するか")
+    skip_llm: bool = Field(
+        False,
+        description="LLM 呼び出しを省略し、特定結果から回答文を組み立てる（判定テスト用）",
+    )
+
+
+def build_answer_without_llm(geolocate_result: dict) -> dict:
+    """
+    LLM を呼ばずに回答文を組み立てる。
+
+    ランドマーク判定テストは found_target で採点するため、再実行時に
+    LLM の API 料金をかけないためのモードで使う。回答文は特定結果を
+    そのまま述べるだけにし、生成 AI の文章は使わない。
+    """
+    ambiguity = (geolocate_result or {}).get("ambiguity") or {}
+    if ambiguity.get("is_ambiguous"):
+        names = [
+            candidate.get("name")
+            for candidate in ambiguity.get("candidates") or []
+            if candidate.get("name")
+        ]
+        if names:
+            return {
+                "answer": "候補は " + "、".join(names[:3]) + " です。",
+                "audio_path": None,
+            }
+
+    found_target = (geolocate_result or {}).get("found_target") or {}
+    name = found_target.get("name")
+    if name:
+        return {"answer": f"{name} です。", "audio_path": None}
+    return {"answer": "対象を特定できませんでした。", "audio_path": None}
 
 
 class AnalyzeResponse(BaseModel):
@@ -309,7 +341,8 @@ CARDINAL_ORDER = ["north", "northeast", "east", "southeast",
 # これらは Overpass のタグ検索に任せる。
 GENERIC_FEATURE_KEYWORDS = {
     "建物", "施設", "駅", "ホテル", "旅館", "博物館", "美術館", "記念館",
-    "神社", "寺院", "教会", "城", "塔", "空港", "公園", "競技場",
+    "神社", "寺院", "教会", "城", "塔", "空港", "公園", "国立公園", "山", "橋",
+    "競技場",
     "スポーツ施設", "観光名所", "観光地", "観光スポット", "カフェ",
     "レストラン", "コンビニ", "病院", "学校", "大学", "店", "お店",
     "商業施設", "宗教施設", "図書館", "公共施設",
@@ -340,6 +373,50 @@ GENERIC_HOSPITAL_SEARCH_TAGS = ["amenity=hospital", "building=hospital"]
 GENERIC_LIBRARY_SEARCH_TAGS = ["amenity=library", "building=library"]
 # `building=public` は日本の公共建築で使われる。
 GENERIC_PUBLIC_SEARCH_TAGS = ["building=public", "amenity=community_centre"]
+# 山は peak と volcano の両方がある（浅間山は natural=peak、桜島は volcano）。
+GENERIC_MOUNTAIN_SEARCH_TAGS = ["natural=peak", "natural=volcano"]
+# 国立公園は relation の boundary=national_park で登録されることが多い。
+# leisure=park だけでは国立公園が拾えない。
+GENERIC_PARK_SEARCH_TAGS = ["leisure=park", "boundary=national_park"]
+# 現在地を包含するエリアを is_in で探すときのタグ。
+# around 検索の外周距離では巨大な公園を拾えないため、包含検索だけ
+# boundary=protected_area も対象にする（富士箱根伊豆国立公園など）。
+CONTAINMENT_SEARCH_TAGS = {
+    "公園": [
+        "boundary=national_park",
+        "boundary=protected_area",
+        "leisure=park",
+        "leisure=nature_reserve",
+    ],
+    "国立公園": [
+        "boundary=national_park",
+        "boundary=protected_area",
+        "leisure=park",
+        "leisure=nature_reserve",
+    ],
+}
+# 橋は man_made=bridge が本体。bridge=yes は道路wayにも付くため使わない。
+GENERIC_BRIDGE_SEARCH_TAGS = ["man_made=bridge"]
+# 城は historic=castle が本体。五稜郭のような要塞は historic=fort を名乗る。
+GENERIC_CASTLE_SEARCH_TAGS = ["historic=castle", "historic=fort", "building=castle", "tourism=attraction"]
+# 塔は building=tower のほか、通信用の communications_tower も含める。
+GENERIC_TOWER_SEARCH_TAGS = [
+    "man_made=tower",
+    "building=tower",
+    "historic=tower",
+    "man_made=communications_tower",
+]
+GENERIC_MUSEUM_SEARCH_TAGS = ["tourism=museum", "building=museum", "tourism=attraction"]
+GENERIC_STADIUM_SEARCH_TAGS = ["leisure=stadium", "leisure=sports_centre"]
+GENERIC_ATTRACTION_SEARCH_TAGS = ["tourism=attraction", "tourism=theme_park"]
+# 観光名所は「最も近い attraction」が正解であることが多い。
+# 著名候補を優先すると、近くの対象より遠くのテーマパークを選んでしまうため、
+# これらのクラス語では知名度フィルタを掛けない（実測: 千葉周作修行之地、
+# アーチェリー、心斎橋筋商店街が遠方の Wikidata 付き候補に負けた）。
+NOTABILITY_FILTER_EXCLUDED_KEYWORDS = {"観光名所", "観光地", "観光スポット"}
+GENERIC_MONUMENT_SEARCH_TAGS = ["historic=monument", "historic=memorial"]
+GENERIC_AIRPORT_SEARCH_TAGS = ["aeroway=aerodrome"]
+GENERIC_HOTEL_SEARCH_TAGS = ["tourism=hotel", "building=hotel"]
 
 GENERIC_SEARCH_PROFILES = {
     "建物": GENERIC_BUILDING_SEARCH_TAGS,
@@ -353,6 +430,22 @@ GENERIC_SEARCH_PROFILES = {
     "病院": GENERIC_HOSPITAL_SEARCH_TAGS,
     "図書館": GENERIC_LIBRARY_SEARCH_TAGS,
     "公共施設": GENERIC_PUBLIC_SEARCH_TAGS,
+    "山": GENERIC_MOUNTAIN_SEARCH_TAGS,
+    "公園": GENERIC_PARK_SEARCH_TAGS,
+    "国立公園": GENERIC_PARK_SEARCH_TAGS,
+    "橋": GENERIC_BRIDGE_SEARCH_TAGS,
+    "城": GENERIC_CASTLE_SEARCH_TAGS,
+    "塔": GENERIC_TOWER_SEARCH_TAGS,
+    "博物館": GENERIC_MUSEUM_SEARCH_TAGS,
+    "美術館": GENERIC_MUSEUM_SEARCH_TAGS,
+    "競技場": GENERIC_STADIUM_SEARCH_TAGS,
+    "スポーツ施設": GENERIC_STADIUM_SEARCH_TAGS,
+    "観光名所": GENERIC_ATTRACTION_SEARCH_TAGS,
+    "観光地": GENERIC_ATTRACTION_SEARCH_TAGS,
+    "観光スポット": GENERIC_ATTRACTION_SEARCH_TAGS,
+    "記念碑": GENERIC_MONUMENT_SEARCH_TAGS,
+    "空港": GENERIC_AIRPORT_SEARCH_TAGS,
+    "ホテル": GENERIC_HOTEL_SEARCH_TAGS,
 }
 
 # 「建物」は searchsynonyms の JA_STOPWORDS で feature_keywords から落ちる。
@@ -368,6 +461,22 @@ GENERIC_SEARCH_FALLBACKS = (
     ("学校", GENERIC_SCHOOL_SEARCH_TAGS),
     ("大学", GENERIC_UNIVERSITY_SEARCH_TAGS),
     ("病院", GENERIC_HOSPITAL_SEARCH_TAGS),
+    ("国立公園", GENERIC_PARK_SEARCH_TAGS),
+    ("公園", GENERIC_PARK_SEARCH_TAGS),
+    ("山", GENERIC_MOUNTAIN_SEARCH_TAGS),
+    ("橋", GENERIC_BRIDGE_SEARCH_TAGS),
+    ("城", GENERIC_CASTLE_SEARCH_TAGS),
+    ("塔", GENERIC_TOWER_SEARCH_TAGS),
+    ("美術館", GENERIC_MUSEUM_SEARCH_TAGS),
+    ("博物館", GENERIC_MUSEUM_SEARCH_TAGS),
+    ("競技場", GENERIC_STADIUM_SEARCH_TAGS),
+    ("スポーツ施設", GENERIC_STADIUM_SEARCH_TAGS),
+    ("観光スポット", GENERIC_ATTRACTION_SEARCH_TAGS),
+    ("観光名所", GENERIC_ATTRACTION_SEARCH_TAGS),
+    ("観光地", GENERIC_ATTRACTION_SEARCH_TAGS),
+    ("記念碑", GENERIC_MONUMENT_SEARCH_TAGS),
+    ("空港", GENERIC_AIRPORT_SEARCH_TAGS),
+    ("ホテル", GENERIC_HOTEL_SEARCH_TAGS),
     ("建物", GENERIC_BUILDING_SEARCH_TAGS),
 )
 
@@ -561,6 +670,165 @@ def overpass_search_with_meta(
         )
 
     return _elements_to_candidates(elements, lat, lon), meta
+
+
+def _element_matches_tags(tags: dict, search_tags) -> bool:
+    """要素のタグが検索タグ（``key=value`` または ``key``）のいずれかに一致するか。"""
+    for tag in search_tags or []:
+        if not isinstance(tag, str):
+            continue
+        if "=" in tag:
+            key, value = tag.split("=", 1)
+            if str(tags.get(key.strip(), "")) == value.strip():
+                return True
+        elif tag in tags:
+            return True
+    return False
+
+
+def _containment_element_ref(element: dict) -> Optional[str]:
+    """is_in が返す area/way/relation を詳細取得用の要素参照へ変換する。"""
+    element_type = element.get("type")
+    element_id = element.get("id")
+    if element_id is None:
+        return None
+    try:
+        element_id = int(element_id)
+    except (TypeError, ValueError):
+        return None
+    if element_type == "area":
+        # Overpass の area id は relation id + 3600000000。
+        if element_id >= 3600000000:
+            return f"rel({element_id - 3600000000})"
+        return None
+    if element_type in ("way", "relation"):
+        return f"{element_type}({element_id})"
+    return None
+
+
+def _fetch_overpass_elements(query: str, meta: dict) -> Optional[list]:
+    """Overpass へ 1 クエリ投げ、要素リストを返す（失敗時は None）。"""
+    global _OVERPASS_PREFERRED_ENDPOINT
+
+    order = list(range(len(OVERPASS_ENDPOINTS)))
+    if 0 <= _OVERPASS_PREFERRED_ENDPOINT < len(OVERPASS_ENDPOINTS):
+        preferred = _OVERPASS_PREFERRED_ENDPOINT
+        order.remove(preferred)
+        order.insert(0, preferred)
+
+    total_started = time.perf_counter()
+    for index in order:
+        endpoint = OVERPASS_ENDPOINTS[index]
+        attempt = {
+            "endpoint": endpoint,
+            "status_code": None,
+            "elapsed_ms": 0,
+            "error": None,
+        }
+        started = time.perf_counter()
+        try:
+            resp = requests.post(
+                endpoint,
+                data={"data": query},
+                headers=OSM_HEADERS,
+                timeout=OVERPASS_TIMEOUT_SEC,
+            )
+            attempt["status_code"] = getattr(resp, "status_code", None)
+            resp.raise_for_status()
+            elements = resp.json().get("elements", [])
+            _OVERPASS_PREFERRED_ENDPOINT = index
+            meta.update(
+                endpoint=endpoint,
+                status_code=attempt["status_code"],
+                error=None,
+                element_count=len(elements),
+            )
+            return elements
+        except Exception as e:  # noqa: BLE001 - 次のエンドポイントへ切り替える
+            attempt["error"] = str(e)
+            meta.update(
+                endpoint=endpoint,
+                status_code=attempt["status_code"],
+                error=str(e),
+            )
+            print(
+                f"[Overpass error] endpoint={endpoint} "
+                f"status={attempt['status_code']} {e}",
+                file=sys.stderr,
+            )
+        finally:
+            attempt["elapsed_ms"] = round(
+                (time.perf_counter() - started) * 1000, 1
+            )
+            meta["attempts"].append(attempt)
+
+    meta["elapsed_ms"] = round((time.perf_counter() - total_started) * 1000, 1)
+    return None
+
+
+def overpass_is_in_with_meta(lat: float, lon: float, tags) -> tuple[list, dict]:
+    """現在地を包含するエリアを検索し、候補と診断情報を返す。
+
+    ``around`` 検索はポリゴンの外周までの距離を見るため、国立公園のように
+    現在地が内部深くにある巨大なエリアを拾えない。``is_in`` で包含エリアを
+    特定し、その中心座標を取得して候補に変換する。
+    """
+    meta = {
+        "query": None,
+        "tags": list(tags or []),
+        "endpoint": None,
+        "status_code": None,
+        "elapsed_ms": 0,
+        "error": None,
+        "cache_hit": False,
+        "element_count": 0,
+        "attempts": [],
+        "method": "is_in",
+    }
+    if not tags:
+        return [], meta
+
+    is_in_query = (
+        f"[out:json][timeout:{OVERPASS_QUERY_TIMEOUT}];"
+        f"is_in({lat},{lon});out tags;"
+    )
+    meta["query"] = is_in_query
+    elements = _fetch_overpass_elements(is_in_query, meta)
+    if not elements:
+        return [], meta
+
+    matched = [
+        element
+        for element in elements
+        if _element_matches_tags(element.get("tags") or {}, tags)
+    ]
+    refs = [
+        ref
+        for ref in (_containment_element_ref(element) for element in matched)
+        if ref
+    ]
+    if not refs:
+        return [], meta
+
+    detail_query = (
+        f"[out:json][timeout:{OVERPASS_QUERY_TIMEOUT}];"
+        f"({''.join(ref + ';' for ref in refs)});out center tags;"
+    )
+    meta["query"] = detail_query
+    detail_elements = _fetch_overpass_elements(detail_query, meta)
+    if not detail_elements:
+        return [], meta
+
+    candidates = _elements_to_candidates(detail_elements, lat, lon)
+    for candidate in candidates:
+        candidate["contained"] = True
+        # 現在地はエリアの内部にあるため、外周中心までの距離は「公園までの
+        # 距離」としては 0 とみなす。中心までの実距離は診断用に残す。
+        candidate["center_distance_meters"] = candidate.get("distance_meters")
+        candidate["distance_meters"] = 0
+        candidate["bearing"] = None
+        candidate["vector_name"] = None
+    return candidates, meta
 
 
 def _elements_to_candidates(elements: list, lat: float, lon: float) -> list:
@@ -769,21 +1037,26 @@ def write_timings_log(record):
         print(f"[timings log warning] {e}", file=sys.stderr)
 
 
-def _generic_search_profile(feature_keywords, question: str):
-    """クラス語だけの質問に対する検索タグを返す。該当しなければ None。"""
+def _generic_profile_entry(feature_keywords, question: str):
+    """クラス語に対応する (キーワード, 検索タグ) を返す。該当なしは (None, None)。"""
     keywords = [str(k) for k in (feature_keywords or [])]
     for keyword in keywords:
         if keyword in GENERIC_SEARCH_PROFILES:
-            return list(GENERIC_SEARCH_PROFILES[keyword])
+            return keyword, list(GENERIC_SEARCH_PROFILES[keyword])
 
     # 解析結果にクラス語が残っていない場合だけ、質問文から補完する。
     # （「建物」は JA_STOPWORDS で feature_keywords から落ちるため）
     if keywords:
-        return None
+        return None, None
     for keyword, tags in GENERIC_SEARCH_FALLBACKS:
         if keyword in (question or ""):
-            return list(tags)
-    return None
+            return keyword, list(tags)
+    return None, None
+
+
+def _generic_search_profile(feature_keywords, question: str):
+    """クラス語だけの質問に対する検索タグを返す。該当しなければ None。"""
+    return _generic_profile_entry(feature_keywords, question)[1]
 
 
 def _prioritize_station_tags(search_tags):
@@ -843,9 +1116,9 @@ def _has_name(candidate: dict) -> bool:
 def _prefer_notable_candidates(candidates: list) -> list:
     """汎用クラス語の検索で、無名・非著名な候補を後回しにする。
 
-    「建物」「商業施設」「宗教施設」の検索では、近くの無名建物や無名POIが
-    距離順で上位を占めやすい。wikidata/wikipedia を持つ候補、次に name を
-    持つ候補を優先し、どちらも無ければ全候補に戻す。
+    「建物」「商業施設」「宗教施設」「城」「博物館」などのクラス語検索では、
+    近くの無名建物や無名POIが距離順で上位を占めやすい。wikidata/wikipedia を
+    持つ候補、次に name を持つ候補を優先し、どちらも無ければ全候補に戻す。
     """
     for predicate in (_has_notability, _has_name):
         filtered = [c for c in candidates if predicate(c)]
@@ -1009,8 +1282,11 @@ def build_geolocate_result(
     # クラス語だけの質問は、類似度検索のタグではなくクラス専用タグで検索する。
     # 例: 「この建物は何？」→ building=yes（historic=building では0件）
     generic_profile = None
+    generic_keyword = None
     if not resolved_name or resolved_name in GENERIC_FEATURE_KEYWORDS:
-        generic_profile = _generic_search_profile(feature_keywords, question)
+        generic_keyword, generic_profile = _generic_profile_entry(
+            feature_keywords, question
+        )
     if generic_profile:
         search_tags = generic_profile
 
@@ -1080,13 +1356,35 @@ def build_geolocate_result(
                 overpass_candidates = _drop_bus_transport_candidates(
                     overpass_candidates, question
                 )
-            if generic_profile:
+            if generic_profile and generic_keyword not in NOTABILITY_FILTER_EXCLUDED_KEYWORDS:
                 overpass_candidates = _prefer_notable_candidates(overpass_candidates)
             candidates = rank_candidates(
                 overpass_candidates, analysis, facing=facing, search_tags=search_tags
             )
             found_target = candidates[0]
             status = "overpass_success"
+        elif generic_keyword in CONTAINMENT_SEARCH_TAGS:
+            # 国立公園のように現在地がポリゴン内部深くにある場合、around 検索では
+            # 外周が 500m 圏外となり 0 件になる。is_in で包含エリアを拾う。
+            containment_tags = CONTAINMENT_SEARCH_TAGS[generic_keyword]
+            containment_candidates, containment_meta = overpass_is_in_with_meta(
+                lat, lon, containment_tags
+            )
+            if timings is not None:
+                timings.mark("overpass_is_in")
+            if containment_candidates:
+                containment_candidates = _prefer_notable_candidates(
+                    containment_candidates
+                )
+                candidates = rank_candidates(
+                    containment_candidates,
+                    analysis,
+                    facing=facing,
+                    search_tags=containment_tags,
+                )
+                found_target = candidates[0]
+                status = "overpass_success"
+                overpass_meta = containment_meta
 
     return {
         "status": status,
@@ -1182,23 +1480,27 @@ def ask(request: AskRequest):
     if request.latitude is not None and request.longitude is not None:
         current_location = (request.latitude, request.longitude)
 
-    try:
-        llm_result = answer_question(
-            geolocate_result=geolocate_result,
-            question=request.question,
-            current_location=current_location,
-            facing=request.facing,
-            generate_audio=request.generate_audio,
-            timings=timer,
-        )
-    except RuntimeError as e:
-        log_record.update(error=f"llm: {e}", timings=timer.timings)
-        write_timings_log(log_record)
-        raise HTTPException(status_code=500, detail=str(e))
-    except Exception as e:
-        log_record.update(error=f"llm: {e}", timings=timer.timings)
-        write_timings_log(log_record)
-        raise HTTPException(status_code=500, detail=f"回答生成に失敗しました: {e}")
+    if request.skip_llm:
+        llm_result = build_answer_without_llm(geolocate_result)
+        timer.mark("llm_skipped")
+    else:
+        try:
+            llm_result = answer_question(
+                geolocate_result=geolocate_result,
+                question=request.question,
+                current_location=current_location,
+                facing=request.facing,
+                generate_audio=request.generate_audio,
+                timings=timer,
+            )
+        except RuntimeError as e:
+            log_record.update(error=f"llm: {e}", timings=timer.timings)
+            write_timings_log(log_record)
+            raise HTTPException(status_code=500, detail=str(e))
+        except Exception as e:
+            log_record.update(error=f"llm: {e}", timings=timer.timings)
+            write_timings_log(log_record)
+            raise HTTPException(status_code=500, detail=f"回答生成に失敗しました: {e}")
 
     audio_url = _to_audio_url(llm_result.get("audio_path"))
 

@@ -92,6 +92,40 @@ def test_ask_success(client, monkeypatch, fake_analysis, fake_nominatim):
     assert captured["geolocate_result"]["found_target"]["name"] == "スターバックス 渋谷店"
 
 
+def test_ask_skip_llm_uses_found_target(client, monkeypatch, fake_analysis, fake_nominatim):
+    """/api/ask は skip_llm=True で LLM を呼ばずに回答文を組み立てる。"""
+    monkeypatch.setattr(main, "analyze_and_search", lambda *a, **k: fake_analysis)
+    monkeypatch.setattr(main, "nominatim_search", lambda *a, **k: fake_nominatim)
+
+    def fail_answer_question(**kwargs):
+        raise AssertionError("skip_llm=True では LLM を呼んではならない")
+
+    monkeypatch.setattr(main, "answer_question", fail_answer_question)
+
+    response = client.post(
+        "/api/ask",
+        json={
+            "question": "右斜め前のスタバはどこ？",
+            "latitude": 35.6812,
+            "longitude": 139.7671,
+            "facing": "southeast",
+            "skip_llm": True,
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["found_target"]["name"] == "スターバックス 渋谷店"
+    assert "スターバックス 渋谷店" in body["answer"]
+    assert body["audio_path"] is None
+
+
+def test_build_answer_without_llm_handles_no_target():
+    result = main.build_answer_without_llm({"status": "not_found", "found_target": None})
+    assert result["answer"]
+    assert result["audio_path"] is None
+
+
 def test_ask_without_location_has_no_distance(client, monkeypatch, fake_analysis, fake_nominatim):
     monkeypatch.setattr(main, "analyze_and_search", lambda *a, **k: fake_analysis)
     monkeypatch.setattr(main, "nominatim_search", lambda *a, **k: fake_nominatim)

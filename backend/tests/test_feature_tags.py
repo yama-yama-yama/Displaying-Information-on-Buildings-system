@@ -203,6 +203,161 @@ def test_generic_search_profile_for_public_building():
     assert tags[0] == "building=public"
 
 
+def test_generic_search_profile_for_mountain():
+    tags = main._generic_search_profile(["山"], "この山は何？")
+    assert tags == ["natural=peak", "natural=volcano"]
+
+
+def test_generic_search_profile_for_park_includes_national_park():
+    tags = main._generic_search_profile(["公園"], "この公園は何？")
+    assert tags[0] == "leisure=park"
+    assert "boundary=national_park" in tags
+
+
+def test_generic_search_profile_for_national_park():
+    tags = main._generic_search_profile(["国立公園"], "この国立公園は何？")
+    assert tags == ["leisure=park", "boundary=national_park"]
+
+
+def test_generic_search_profile_for_bridge_from_question():
+    """「橋」は feature_keywords から落ちるため、質問文から補完する。"""
+    assert main._generic_search_profile([], "この橋は何？") == ["man_made=bridge"]
+
+
+def test_generic_search_profile_for_castle_excludes_attraction():
+    tags = main._generic_search_profile(["城"], "この城は何？")
+    assert tags[0] == "historic=castle"
+    assert "historic=fort" in tags
+    assert "building=castle" in tags
+
+
+def test_generic_search_profile_for_tower():
+    tags = main._generic_search_profile(["塔"], "この塔は何？")
+    assert tags[0] == "man_made=tower"
+    assert "building=tower" in tags
+
+
+def test_generic_search_profile_for_museum_and_art_museum():
+    assert main._generic_search_profile(["博物館"], "この博物館は何？")[0] == "tourism=museum"
+    assert main._generic_search_profile(["美術館"], "この美術館は何？")[0] == "tourism=museum"
+
+
+def test_generic_search_profile_for_stadium():
+    tags = main._generic_search_profile(["競技場"], "この競技場は何？")
+    assert tags[0] == "leisure=stadium"
+
+
+def test_generic_search_profile_for_attraction_includes_theme_park():
+    tags = main._generic_search_profile(["観光名所"], "この観光名所は何？")
+    assert tags[0] == "tourism=attraction"
+    assert "tourism=theme_park" in tags
+
+
+def test_generic_search_profile_for_hotel():
+    tags = main._generic_search_profile(["ホテル"], "このホテルは何？")
+    assert tags[0] == "tourism=hotel"
+
+
+def test_generic_profile_entry_returns_keyword():
+    keyword, tags = main._generic_profile_entry(["観光名所"], "この観光名所は何？")
+    assert keyword == "観光名所"
+    assert tags[0] == "tourism=attraction"
+
+
+def test_attraction_prefers_nearest_over_far_notable(monkeypatch):
+    """「観光名所」では Wikidata 付きの遠隔候補より最寄りを選ぶ。"""
+    near = {
+        "name": "千葉周作修行之地",
+        "distance_meters": 80,
+        "bearing": 0,
+        "tags": {"tourism": "attraction"},
+    }
+    far = {
+        "name": "小山樋門",
+        "distance_meters": 475,
+        "bearing": 0,
+        "tags": {"tourism": "attraction", "wikidata": "Q65962636"},
+    }
+    monkeypatch.setattr(main, "nominatim_search", lambda *a, **k: None)
+    monkeypatch.setattr(
+        main,
+        "overpass_search_with_meta",
+        lambda *a, **k: ([far, near], {"endpoint": "test"}),
+    )
+
+    analysis = {
+        "resolved_entities": [],
+        "expanded_tags": ["tourism=attraction"],
+        "feature_keywords": ["観光名所"],
+        "directions": [],
+    }
+    result = main.build_geolocate_result("この観光名所は何？", analysis, lat=35.0, lon=136.0)
+    assert result["found_target"]["name"] == "千葉周作修行之地"
+
+
+def test_generic_castle_prefers_wikidata_candidate(monkeypatch):
+    """「城」の質問では、無名の城壁より Wikidata 付きの天守を優先する。"""
+    named = {
+        "name": "姫路城",
+        "distance_meters": 334,
+        "bearing": 0,
+        "tags": {"historic": "castle", "building": "castle", "wikidata": "Q188754"},
+    }
+    wall = {
+        "name": "名称不明の施設",
+        "distance_meters": 261,
+        "bearing": 0,
+        "tags": {"historic": "castle", "barrier": "wall"},
+    }
+    monkeypatch.setattr(main, "nominatim_search", lambda *a, **k: None)
+
+    def fake_overpass_search(lat, lon, tags, **kwargs):
+        assert tags[0] == "historic=castle"
+        assert "building=castle" in tags
+        return ([wall, named], {"endpoint": "test"})
+
+    monkeypatch.setattr(main, "overpass_search_with_meta", fake_overpass_search)
+
+    analysis = {
+        "resolved_entities": [],
+        "expanded_tags": ["historic=castle"],
+        "feature_keywords": ["城"],
+        "directions": [],
+    }
+    result = main.build_geolocate_result("この城は何？", analysis, lat=34.84, lon=134.69)
+    assert result["found_target"]["name"] == "姫路城"
+
+
+def test_generic_keywords_include_mountain_park_bridge():
+    assert {"山", "公園", "国立公園", "橋"} <= main.GENERIC_FEATURE_KEYWORDS
+
+
+def test_build_geolocate_result_uses_mountain_tags(monkeypatch):
+    captured = {}
+
+    def fake_nominatim(*a, **k):
+        captured["nominatim"] = True
+        return None
+
+    def fake_overpass_search(lat, lon, tags, **kwargs):
+        captured["tags"] = tags
+        return ([], {"endpoint": "test"})
+
+    monkeypatch.setattr(main, "nominatim_search", fake_nominatim)
+    monkeypatch.setattr(main, "overpass_search_with_meta", fake_overpass_search)
+
+    analysis = {
+        "resolved_entities": [],
+        "expanded_tags": ["natural=peak"],
+        "feature_keywords": ["山"],
+        "directions": [],
+    }
+    main.build_geolocate_result("この山は何？", analysis, lat=36.4, lon=138.5)
+
+    assert captured["tags"] == ["natural=peak", "natural=volcano"]
+    assert "nominatim" not in captured
+
+
 def test_generic_keywords_include_library_and_public():
     assert {"図書館", "公共施設"} <= main.GENERIC_FEATURE_KEYWORDS
 

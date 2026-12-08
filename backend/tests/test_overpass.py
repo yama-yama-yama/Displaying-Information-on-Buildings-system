@@ -383,3 +383,139 @@ def test_build_geolocate_result_no_overpass_without_location(monkeypatch):
     result = main.build_geolocate_result("カフェは？", analysis, lat=None, lon=None)
 
     assert result["status"] == "not_found"
+
+
+# ==============================================================================
+# is_in（包含エリア検索）
+# ==============================================================================
+
+def test_element_matches_tags_supports_key_value_and_key():
+    tags = {"boundary": "national_park", "name": "知床国立公園"}
+    assert main._element_matches_tags(tags, ["boundary=national_park"])
+    assert main._element_matches_tags(tags, ["boundary"])
+    assert not main._element_matches_tags(tags, ["leisure=park"])
+
+
+def test_overpass_is_in_with_meta_fetches_center(monkeypatch):
+    is_in_payload = {
+        "elements": [
+            {
+                "type": "area",
+                "id": 3605664674,
+                "tags": {
+                    "boundary": "national_park",
+                    "name": "知床国立公園",
+                    "wikidata": "Q739391",
+                },
+            },
+            {
+                "type": "area",
+                "id": 3600382313,
+                "tags": {"boundary": "administrative", "name": "日本"},
+            },
+        ]
+    }
+    detail_payload = {
+        "elements": [
+            {
+                "type": "relation",
+                "id": 5664674,
+                "center": {"lat": 44.1764, "lon": 145.1899},
+                "tags": {
+                    "boundary": "national_park",
+                    "name": "知床国立公園",
+                    "wikidata": "Q739391",
+                },
+            }
+        ]
+    }
+    queries = []
+
+    def fake_post(url, data=None, headers=None, timeout=None):
+        query = data["data"]
+        queries.append(query)
+        return FakeResponse(is_in_payload if "is_in(" in query else detail_payload)
+
+    monkeypatch.setattr(main, "OVERPASS_ENDPOINTS", ["http://test/api"])
+    monkeypatch.setattr(main, "_OVERPASS_PREFERRED_ENDPOINT", 0)
+    monkeypatch.setattr(main.requests, "post", fake_post)
+
+    candidates, meta = main.overpass_is_in_with_meta(
+        44.16, 145.23, ["boundary=national_park", "boundary=protected_area"]
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0]["name"] == "知床国立公園"
+    assert candidates[0]["contained"] is True
+    assert candidates[0]["distance_meters"] == 0
+    assert candidates[0]["center_distance_meters"] > 0
+    assert "is_in(44.16,145.23)" in queries[0]
+    assert "rel(5664674)" in queries[-1]
+    assert meta["method"] == "is_in"
+
+
+def test_build_geolocate_result_uses_is_in_for_enclosing_park(monkeypatch):
+    monkeypatch.setattr(main, "nominatim_search", lambda *a, **k: None)
+    monkeypatch.setattr(
+        main,
+        "overpass_search_with_meta",
+        lambda *a, **k: ([], {"endpoint": "around", "element_count": 0}),
+    )
+
+    contained = {
+        "name": "知床国立公園",
+        "latitude": 44.1764,
+        "longitude": 145.1899,
+        "osm_class": "boundary",
+        "osm_type": "national_park",
+        "distance_meters": 4200,
+        "bearing": 280,
+        "vector_name": "西",
+        "tags": {"boundary": "national_park", "wikidata": "Q739391"},
+        "contained": True,
+    }
+    monkeypatch.setattr(
+        main,
+        "overpass_is_in_with_meta",
+        lambda *a, **k: ([contained], {"endpoint": "isin", "method": "is_in"}),
+    )
+
+    analysis = {
+        "resolved_entities": [],
+        "expanded_tags": [],
+        "feature_keywords": ["公園"],
+        "directions": [],
+    }
+    result = main.build_geolocate_result(
+        "この公園は何？", analysis, lat=44.16, lon=145.23
+    )
+
+    assert result["status"] == "overpass_success"
+    assert result["found_target"]["name"] == "知床国立公園"
+    assert result["overpass"]["method"] == "is_in"
+
+
+def test_build_geolocate_result_skips_is_in_for_non_area_class(monkeypatch):
+    monkeypatch.setattr(main, "nominatim_search", lambda *a, **k: None)
+    monkeypatch.setattr(
+        main,
+        "overpass_search_with_meta",
+        lambda *a, **k: ([], {"endpoint": "around", "element_count": 0}),
+    )
+
+    def fail(*args, **kwargs):  # pragma: no cover
+        raise AssertionError("公園以外では is_in を呼ばない")
+
+    monkeypatch.setattr(main, "overpass_is_in_with_meta", fail)
+
+    analysis = {
+        "resolved_entities": [],
+        "expanded_tags": [],
+        "feature_keywords": ["神社"],
+        "directions": [],
+    }
+    result = main.build_geolocate_result(
+        "この神社は何？", analysis, lat=35.0, lon=136.0
+    )
+
+    assert result["status"] == "not_found"

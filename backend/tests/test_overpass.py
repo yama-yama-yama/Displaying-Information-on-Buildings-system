@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 """Overpass 周辺検索と候補ランキングのテスト。"""
 
+import os
+
+import pytest
+
 import main
 
 
@@ -145,6 +149,16 @@ def test_overpass_timeout_from_env(monkeypatch):
 
     main.overpass_search(35.0, 139.0, ["amenity=cafe"])
     assert captured["timeout"] == 42
+
+
+@pytest.mark.skipif(
+    os.getenv("OVERPASS_TIMEOUT_SEC") is not None,
+    reason="OVERPASS_TIMEOUT_SEC が環境変数で上書きされている",
+)
+def test_overpass_default_timeout_covers_public_latency():
+    """公開 Overpass の実測 40〜53 秒をカバーする既定値であること（2026-12-08）。"""
+    assert main.OVERPASS_TIMEOUT_SEC >= 60
+    assert main.OVERPASS_QUERY_TIMEOUT == main.OVERPASS_TIMEOUT_SEC - 5
 
 
 def test_overpass_falls_back_to_secondary(monkeypatch):

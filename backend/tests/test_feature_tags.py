@@ -247,6 +247,34 @@ def test_generic_search_profile_for_stadium():
     assert tags[0] == "leisure=stadium"
 
 
+def test_generic_search_profile_for_dome_includes_building_stadium():
+    """「ドーム」は building=stadium で描かれる施設（サンドーム福井など）も探す。"""
+    tags = main._generic_search_profile(["ドーム"], "左前のドームの大きさは")
+    assert tags[0] == "leisure=stadium"
+    assert "building=stadium" in tags
+
+
+def test_generic_profile_entry_ignores_direction_words():
+    """「左前のドーム」でも方向詞を除いたクラス語でプロファイルを引く。"""
+    analysis = {
+        "directions": [
+            {"category": "relative", "key": "front_left", "matched": "左前"}
+        ]
+    }
+    content = main._content_feature_keywords(["左前", "ドーム"], analysis)
+    assert content == ["ドーム"]
+
+    keyword, tags = main._generic_profile_entry(content, "左前のドームの大きさは")
+    assert keyword == "ドーム"
+    assert "building=stadium" in tags
+
+
+def test_content_feature_keywords_keeps_names_with_direction_kanji():
+    """「南館」のような固有名詞の一部は方向詞として削らない。"""
+    analysis = {"directions": []}
+    assert main._content_feature_keywords(["南館"], analysis) == ["南館"]
+
+
 def test_generic_search_profile_for_attraction_includes_theme_park():
     tags = main._generic_search_profile(["観光名所"], "この観光名所は何？")
     assert tags[0] == "tourism=attraction"

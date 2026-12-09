@@ -116,7 +116,12 @@ def test_build_geolocate_result_uses_feature_keywords(monkeypatch):
 
 
 def test_build_geolocate_result_finds_sandome(monkeypatch):
-    """記録座標とドームのタグから、Overpass 経由でサンドーム福井を特定できる。"""
+    """実解析相当の疎なタグから、ドーム→building=stadium でサンドーム福井を特定できる。
+
+    解析パイプラインは「ドーム」に対して ``leisure=stadium`` しか返さないが、
+    サンドーム福井は ``building=stadium`` で描かれている。クラス語プロファイルで
+    ``building=stadium`` を補えることを検証する（手動で expanded_tags に足さない）。
+    """
     fixture_path = os.path.join(
         os.path.dirname(__file__), "fixtures", "overpass_sandome.json"
     )
@@ -128,20 +133,119 @@ def test_build_geolocate_result_finds_sandome(monkeypatch):
 
     analysis = {
         "resolved_entities": [],
-        "expanded_tags": ["leisure=stadium", "building=stadium"],
-        "feature_keywords": ["ドーム"],
-        "directions": [],
+        "expanded_tags": ["leisure=stadium"],
+        "feature_keywords": ["左前", "ドーム"],
+        "directions": [
+            {"category": "relative", "key": "front_left", "matched": "左前"}
+        ],
     }
 
     result = main.build_geolocate_result(
-        "前方のドームの大きさ",
+        "左前のドームの大きさは",
         analysis,
         lat=35.93195159457257,
         lon=136.184824593492,
+        facing="southwest",
     )
 
+    assert "building=stadium" in result["search_tags"]
     assert result["status"] == "overpass_success"
     target = result["found_target"]
     assert target["name"] == "サンドーム福井"
     assert 170 <= target["distance_meters"] <= 190
+
+
+class FakeTextResponse:
+    def __init__(self, text, status_code=200):
+        self.text = text
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        pass
+
+
+OSM_MAP_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="test">
+  <node id="1" lat="35.9305000" lon="136.1857000"/>
+  <node id="2" lat="35.9307000" lon="136.1859000"/>
+  <node id="3" lat="35.9305100" lon="136.1857100"/>
+  <way id="523336150">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <tag k="building" v="stadium"/>
+    <tag k="name" v="サンドーム福井"/>
+  </way>
+  <node id="4" lat="35.9305200" lon="136.1857200">
+    <tag k="amenity" v="cafe"/>
+    <tag k="name" v="関係ないカフェ"/>
+  </node>
+</osm>
+"""
+
+
+def test_parse_osm_map_elements_matches_tags_and_centers_ways():
+    elements = main._parse_osm_map_elements(OSM_MAP_XML, ["building=stadium"])
+
+    assert len(elements) == 1
+    element = elements[0]
+    assert element["type"] == "way"
+    assert element["id"] == 523336150
+    assert element["tags"]["name"] == "サンドーム福井"
+    assert abs(element["center"]["lat"] - 35.9306) < 1e-6
+    assert abs(element["center"]["lon"] - 136.1858) < 1e-6
+
+
+def test_overpass_search_falls_back_to_osm_api(monkeypatch):
+    """公開 Overpass が落ちていても OSM map API で候補を取得できる。"""
+
+    def fail_post(*args, **kwargs):
+        raise RuntimeError("overpass down")
+
+    monkeypatch.setattr(main.requests, "post", fail_post)
+    monkeypatch.setattr(
+        main.requests, "get", lambda *a, **k: FakeTextResponse(OSM_MAP_XML)
+    )
+    monkeypatch.setattr(main, "OSM_API_FALLBACK", True)
+    monkeypatch.setattr(main, "OSM_API_FIRST", False)
+    monkeypatch.setattr(main, "_OVERPASS_CACHE", {})
+
+    candidates, meta = main.overpass_search_with_meta(
+        35.9306,
+        136.1858,
+        ["building=stadium"],
+        radius=500,
+        use_cache=False,
+        sticky=False,
+    )
+
+    assert meta["source"] == "osm_api"
+    assert meta["status_code"] == 200
+    assert [c["name"] for c in candidates] == ["サンドーム福井"]
+
+
+def test_osm_api_first_skips_overpass(monkeypatch):
+    """OSM_API_FIRST が有効なら Overpass を呼ばず OSM API を使う。"""
+
+    def fail_post(*args, **kwargs):
+        raise AssertionError("Overpass should not be called")
+
+    monkeypatch.setattr(main.requests, "post", fail_post)
+    monkeypatch.setattr(
+        main.requests, "get", lambda *a, **k: FakeTextResponse(OSM_MAP_XML)
+    )
+    monkeypatch.setattr(main, "OSM_API_FALLBACK", True)
+    monkeypatch.setattr(main, "OSM_API_FIRST", True)
+    monkeypatch.setattr(main, "_OVERPASS_CACHE", {})
+
+    candidates, meta = main.overpass_search_with_meta(
+        35.9306,
+        136.1858,
+        ["building=stadium"],
+        radius=500,
+        use_cache=False,
+        sticky=False,
+    )
+
+    assert meta["source"] == "osm_api"
+    assert [c["name"] for c in candidates] == ["サンドーム福井"]
 

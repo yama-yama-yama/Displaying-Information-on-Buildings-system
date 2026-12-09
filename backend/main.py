@@ -14,6 +14,7 @@ import re
 import sys
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Optional
 from urllib.parse import urlparse
@@ -317,12 +318,32 @@ OVERPASS_ENDPOINTS = _env_list(
 # 後方互換（既存コード・テストからの参照用）
 OVERPASS_URL = OVERPASS_ENDPOINTS[0]
 OVERPASS_RADIUS_M = 500
-# 公開 Overpass の 502 / read timeout を避けるため、1エンドポイントあたりを短くする
-OVERPASS_TIMEOUT_SEC = int(os.getenv("OVERPASS_TIMEOUT_SEC", "25"))
+# 公開 Overpass は負荷時にキュー待ちが長い。実測（2026-12-08、半径500m・
+# 最大4タグ、overpass-api.de）では処理されたクエリが 40〜53 秒かかった。
+# 25 秒では必ず打ち切られるため、最大値に余裕をみて 90 秒を既定にする。
+# ローカル Overpass を使う場合は環境変数で短くしてよい。
+OVERPASS_TIMEOUT_SEC = int(os.getenv("OVERPASS_TIMEOUT_SEC", "90"))
 # Overpass QL 側の timeout は HTTP より少し短くして、サーバ側で打ち切らせる
 OVERPASS_QUERY_TIMEOUT = max(5, OVERPASS_TIMEOUT_SEC - 5)
 # 同一地点・同一タグの結果を短時間キャッシュする（秒）
 OVERPASS_CACHE_TTL_SEC = float(os.getenv("OVERPASS_CACHE_TTL_SEC", "60"))
+
+# Vercel などのサーバーレス環境では公開 Overpass が 502 / read timeout に
+# なりやすい（実測: overpass-api.de 502、kumi.systems 25秒タイムアウト）。
+# その場合の代替データ源として OSM の map API（bbox 内の生データ）を使う。
+OSM_API_URL = os.getenv("OSM_API_URL", "https://api.openstreetmap.org").rstrip("/")
+OSM_API_TIMEOUT_SEC = int(os.getenv("OSM_API_TIMEOUT_SEC", "20"))
+OSM_API_FALLBACK = os.getenv("OSM_API_FALLBACK", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+# Vercel 上では公開 Overpass より OSM API の方が到達性が高いため、
+# 自動的に OSM API を先に試す。ローカルでは従来どおり Overpass を使う。
+OSM_API_FIRST = os.getenv(
+    "OSM_API_FIRST", "1" if os.getenv("VERCEL") else "0"
+).strip().lower() in ("1", "true", "yes", "on")
 
 _OVERPASS_CACHE: dict = {}
 _OVERPASS_PREFERRED_ENDPOINT = 0
@@ -342,7 +363,7 @@ CARDINAL_ORDER = ["north", "northeast", "east", "southeast",
 GENERIC_FEATURE_KEYWORDS = {
     "建物", "施設", "駅", "ホテル", "旅館", "博物館", "美術館", "記念館",
     "神社", "寺院", "教会", "城", "塔", "空港", "公園", "国立公園", "山", "橋",
-    "競技場",
+    "競技場", "ドーム", "スタジアム", "球場", "アリーナ", "体育館", "武道館",
     "スポーツ施設", "観光名所", "観光地", "観光スポット", "カフェ",
     "レストラン", "コンビニ", "病院", "学校", "大学", "店", "お店",
     "商業施設", "宗教施設", "図書館", "公共施設",
@@ -407,7 +428,16 @@ GENERIC_TOWER_SEARCH_TAGS = [
     "man_made=communications_tower",
 ]
 GENERIC_MUSEUM_SEARCH_TAGS = ["tourism=museum", "building=museum", "tourism=attraction"]
-GENERIC_STADIUM_SEARCH_TAGS = ["leisure=stadium", "leisure=sports_centre"]
+# ドーム・競技場は building=stadium で描かれることが多い
+# （例: サンドーム福井）。leisure=stadium だけでは 0 件になる。
+GENERIC_STADIUM_SEARCH_TAGS = [
+    "leisure=stadium",
+    "building=stadium",
+    "leisure=sports_centre",
+    "building=sports_centre",
+    "leisure=sports_hall",
+    "building=sports_hall",
+]
 GENERIC_ATTRACTION_SEARCH_TAGS = ["tourism=attraction", "tourism=theme_park"]
 # 観光名所は「最も近い attraction」が正解であることが多い。
 # 著名候補を優先すると、近くの対象より遠くのテーマパークを選んでしまうため、
@@ -439,6 +469,12 @@ GENERIC_SEARCH_PROFILES = {
     "博物館": GENERIC_MUSEUM_SEARCH_TAGS,
     "美術館": GENERIC_MUSEUM_SEARCH_TAGS,
     "競技場": GENERIC_STADIUM_SEARCH_TAGS,
+    "ドーム": GENERIC_STADIUM_SEARCH_TAGS,
+    "スタジアム": GENERIC_STADIUM_SEARCH_TAGS,
+    "球場": GENERIC_STADIUM_SEARCH_TAGS,
+    "アリーナ": GENERIC_STADIUM_SEARCH_TAGS,
+    "体育館": GENERIC_STADIUM_SEARCH_TAGS,
+    "武道館": GENERIC_STADIUM_SEARCH_TAGS,
     "スポーツ施設": GENERIC_STADIUM_SEARCH_TAGS,
     "観光名所": GENERIC_ATTRACTION_SEARCH_TAGS,
     "観光地": GENERIC_ATTRACTION_SEARCH_TAGS,
@@ -470,6 +506,12 @@ GENERIC_SEARCH_FALLBACKS = (
     ("美術館", GENERIC_MUSEUM_SEARCH_TAGS),
     ("博物館", GENERIC_MUSEUM_SEARCH_TAGS),
     ("競技場", GENERIC_STADIUM_SEARCH_TAGS),
+    ("ドーム", GENERIC_STADIUM_SEARCH_TAGS),
+    ("スタジアム", GENERIC_STADIUM_SEARCH_TAGS),
+    ("球場", GENERIC_STADIUM_SEARCH_TAGS),
+    ("アリーナ", GENERIC_STADIUM_SEARCH_TAGS),
+    ("体育館", GENERIC_STADIUM_SEARCH_TAGS),
+    ("武道館", GENERIC_STADIUM_SEARCH_TAGS),
     ("スポーツ施設", GENERIC_STADIUM_SEARCH_TAGS),
     ("観光スポット", GENERIC_ATTRACTION_SEARCH_TAGS),
     ("観光名所", GENERIC_ATTRACTION_SEARCH_TAGS),
@@ -526,6 +568,171 @@ def _overpass_tag_filter(tag: str) -> Optional[str]:
     return f'["{tag}"]'
 
 
+def _osm_api_bbox(lat: float, lon: float, radius: int):
+    """緯度経度と半径(m)から OSM map API 用の bbox を作る。"""
+    lat_delta = radius / 111320.0
+    lon_delta = radius / (111320.0 * max(0.2, math.cos(math.radians(lat))))
+    return (
+        lon - lon_delta,
+        lat - lat_delta,
+        lon + lon_delta,
+        lat + lat_delta,
+    )
+
+
+def _element_center(element: dict):
+    """Overpass 形式の要素（node/way/relation）から代表座標を取り出す。"""
+    if element.get("lat") is not None and element.get("lon") is not None:
+        return float(element["lat"]), float(element["lon"])
+    center = element.get("center") or {}
+    if center.get("lat") is not None and center.get("lon") is not None:
+        return float(center["lat"]), float(center["lon"])
+    return None
+
+
+def _parse_osm_map_elements(xml_text: str, search_tags) -> list:
+    """OSM map API の XML を Overpass 風の要素リストへ変換する。
+
+    Overpass の ``out center tags`` と同じ形（node は lat/lon、way/relation は
+    center）に揃える。way の中心は構成ノードの平均座標で近似する。
+    """
+    root = ET.fromstring(xml_text)
+    node_coords = {}
+    way_refs = {}
+
+    for element in root.findall("node"):
+        node_id = element.get("id")
+        try:
+            node_coords[node_id] = (
+                float(element.get("lat")),
+                float(element.get("lon")),
+            )
+        except (TypeError, ValueError):
+            continue
+
+    for element in root.findall("way"):
+        way_id = element.get("id")
+        refs = [nd.get("ref") for nd in element.findall("nd") if nd.get("ref")]
+        if way_id and refs:
+            way_refs[way_id] = refs
+
+    def center_from_refs(refs):
+        coords = [node_coords[ref] for ref in refs if ref in node_coords]
+        if not coords:
+            return None
+        return (
+            sum(coord[0] for coord in coords) / len(coords),
+            sum(coord[1] for coord in coords) / len(coords),
+        )
+
+    def tags_of(element):
+        return {
+            tag.get("k"): tag.get("v")
+            for tag in element.findall("tag")
+            if tag.get("k")
+        }
+
+    elements = []
+    for element in root:
+        tags = tags_of(element)
+        if not _element_matches_tags(tags, search_tags):
+            continue
+        try:
+            element_id = int(element.get("id"))
+        except (TypeError, ValueError):
+            continue
+
+        if element.tag == "node":
+            try:
+                lat = float(element.get("lat"))
+                lon = float(element.get("lon"))
+            except (TypeError, ValueError):
+                continue
+            elements.append(
+                {"type": "node", "id": element_id, "lat": lat, "lon": lon, "tags": tags}
+            )
+        elif element.tag == "way":
+            center = center_from_refs(way_refs.get(str(element.get("id")), []))
+            if center is None:
+                continue
+            elements.append(
+                {
+                    "type": "way",
+                    "id": element_id,
+                    "center": {"lat": center[0], "lon": center[1]},
+                    "tags": tags,
+                }
+            )
+        elif element.tag == "relation":
+            refs = []
+            for member in element.findall("member"):
+                member_type = member.get("type")
+                member_ref = member.get("ref")
+                if not member_ref:
+                    continue
+                if member_type == "node":
+                    refs.append(member_ref)
+                elif member_type == "way":
+                    refs.extend(way_refs.get(member_ref, []))
+            center = center_from_refs(refs)
+            if center is None:
+                continue
+            elements.append(
+                {
+                    "type": "relation",
+                    "id": element_id,
+                    "center": {"lat": center[0], "lon": center[1]},
+                    "tags": tags,
+                }
+            )
+    return elements
+
+
+def _fetch_osm_api_elements(
+    lat: float, lon: float, radius: int, tags
+) -> tuple[Optional[list], dict]:
+    """OSM map API から bbox 内の要素を取得する。失敗時は ``None``。"""
+    bbox = _osm_api_bbox(lat, lon, radius)
+    url = f"{OSM_API_URL}/api/0.6/map"
+    params = {"bbox": ",".join(f"{value:.7f}" for value in bbox)}
+    attempt = {
+        "endpoint": url,
+        "status_code": None,
+        "elapsed_ms": 0,
+        "error": None,
+        "source": "osm_api",
+    }
+    started = time.perf_counter()
+    try:
+        resp = requests.get(
+            url,
+            params=params,
+            headers={**OSM_HEADERS, "Accept": "application/xml"},
+            timeout=OSM_API_TIMEOUT_SEC,
+        )
+        attempt["status_code"] = getattr(resp, "status_code", None)
+        resp.raise_for_status()
+        elements = _parse_osm_map_elements(resp.text, tags)
+        # bbox は矩形なので、半径外（四隅）の要素を落とす。
+        filtered = []
+        for element in elements:
+            center = _element_center(element)
+            if center is None:
+                continue
+            if haversine(lat, lon, center[0], center[1]) <= radius:
+                filtered.append(element)
+        attempt["element_count"] = len(filtered)
+        return filtered, attempt
+    except Exception as e:  # noqa: BLE001 - Overpass へフォールバックする
+        attempt["error"] = str(e)
+        print(f"[OSM API error] {e}", file=sys.stderr)
+        return None, attempt
+    finally:
+        attempt["elapsed_ms"] = round(
+            (time.perf_counter() - started) * 1000, 1
+        )
+
+
 def overpass_search_with_meta(
     lat: float,
     lon: float,
@@ -559,6 +766,7 @@ def overpass_search_with_meta(
         "cache_hit": False,
         "element_count": 0,
         "attempts": [],
+        "source": "overpass",
     }
     if not filters:
         return [], meta
@@ -592,60 +800,92 @@ def overpass_search_with_meta(
             meta["query"] = query
             return _elements_to_candidates(elements, lat, lon), meta
 
-    order = list(range(len(OVERPASS_ENDPOINTS)))
-    if sticky and 0 <= _OVERPASS_PREFERRED_ENDPOINT < len(OVERPASS_ENDPOINTS):
-        preferred = _OVERPASS_PREFERRED_ENDPOINT
-        order.remove(preferred)
-        order.insert(0, preferred)
-
     total_started = time.perf_counter()
     elements = None
-    for index in order:
-        endpoint = OVERPASS_ENDPOINTS[index]
-        attempt = {
-            "endpoint": endpoint,
-            "status_code": None,
-            "elapsed_ms": 0,
-            "error": None,
-        }
-        started = time.perf_counter()
-        try:
-            resp = requests.post(
-                endpoint,
-                data={"data": query},
-                headers=OSM_HEADERS,
-                timeout=OVERPASS_TIMEOUT_SEC,
-            )
-            attempt["status_code"] = getattr(resp, "status_code", None)
-            resp.raise_for_status()
-            elements = resp.json().get("elements", [])
-            _OVERPASS_PREFERRED_ENDPOINT = index
+    source = "overpass"
+
+    # Vercel など Overpass が不安定な環境では OSM API を先に試す。
+    if OSM_API_FALLBACK and OSM_API_FIRST:
+        api_elements, api_attempt = _fetch_osm_api_elements(lat, lon, radius, tags)
+        meta["attempts"].append(api_attempt)
+        if api_elements is not None:
+            elements = api_elements
+            source = "osm_api"
             meta.update(
-                endpoint=endpoint,
-                status_code=attempt["status_code"],
+                endpoint=api_attempt["endpoint"],
+                status_code=api_attempt["status_code"],
                 error=None,
-                element_count=len(elements),
+                element_count=len(api_elements),
             )
-            break
-        except Exception as e:  # noqa: BLE001 - 次のエンドポイントへ切り替える
-            attempt["error"] = str(e)
+
+    if elements is None:
+        order = list(range(len(OVERPASS_ENDPOINTS)))
+        if sticky and 0 <= _OVERPASS_PREFERRED_ENDPOINT < len(OVERPASS_ENDPOINTS):
+            preferred = _OVERPASS_PREFERRED_ENDPOINT
+            order.remove(preferred)
+            order.insert(0, preferred)
+
+        for index in order:
+            endpoint = OVERPASS_ENDPOINTS[index]
+            attempt = {
+                "endpoint": endpoint,
+                "status_code": None,
+                "elapsed_ms": 0,
+                "error": None,
+            }
+            started = time.perf_counter()
+            try:
+                resp = requests.post(
+                    endpoint,
+                    data={"data": query},
+                    headers=OSM_HEADERS,
+                    timeout=OVERPASS_TIMEOUT_SEC,
+                )
+                attempt["status_code"] = getattr(resp, "status_code", None)
+                resp.raise_for_status()
+                elements = resp.json().get("elements", [])
+                _OVERPASS_PREFERRED_ENDPOINT = index
+                meta.update(
+                    endpoint=endpoint,
+                    status_code=attempt["status_code"],
+                    error=None,
+                    element_count=len(elements),
+                )
+                break
+            except Exception as e:  # noqa: BLE001 - 次のエンドポイントへ切り替える
+                attempt["error"] = str(e)
+                meta.update(
+                    endpoint=endpoint,
+                    status_code=attempt["status_code"],
+                    error=str(e),
+                )
+                print(
+                    f"[Overpass error] endpoint={endpoint} "
+                    f"status={attempt['status_code']} {e}",
+                    file=sys.stderr,
+                )
+            finally:
+                attempt["elapsed_ms"] = round(
+                    (time.perf_counter() - started) * 1000, 1
+                )
+                meta["attempts"].append(attempt)
+
+    if elements is None and OSM_API_FALLBACK and not OSM_API_FIRST:
+        # 全 Overpass が失敗した場合の最後の手段として OSM API を使う。
+        api_elements, api_attempt = _fetch_osm_api_elements(lat, lon, radius, tags)
+        meta["attempts"].append(api_attempt)
+        if api_elements is not None:
+            elements = api_elements
+            source = "osm_api"
             meta.update(
-                endpoint=endpoint,
-                status_code=attempt["status_code"],
-                error=str(e),
+                endpoint=api_attempt["endpoint"],
+                status_code=api_attempt["status_code"],
+                error=None,
+                element_count=len(api_elements),
             )
-            print(
-                f"[Overpass error] endpoint={endpoint} "
-                f"status={attempt['status_code']} {e}",
-                file=sys.stderr,
-            )
-        finally:
-            attempt["elapsed_ms"] = round(
-                (time.perf_counter() - started) * 1000, 1
-            )
-            meta["attempts"].append(attempt)
 
     meta["elapsed_ms"] = round((time.perf_counter() - total_started) * 1000, 1)
+    meta["source"] = source
 
     if elements is None:
         return [], meta
@@ -661,6 +901,7 @@ def overpass_search_with_meta(
                 "error",
                 "element_count",
                 "attempts",
+                "source",
             )
         }
         _OVERPASS_CACHE[cache_key] = (
@@ -892,14 +1133,25 @@ def _parse_facing(facing: Optional[str]) -> Optional[float]:
     return FACING_BEARINGS.get(facing.strip().lower())
 
 
+def _direction_bin_distance(a: int, b: int) -> int:
+    """8方位のビン番号の差（0〜4、循環）。"""
+    diff = abs(a - b) % 8
+    return min(diff, 8 - diff)
+
+
 def _direction_match_score(bearing: float, analysis: dict, facing: Optional[str]) -> float:
     """
     質問中の方向表現と候補の方位が一致するかを 0.0〜1.0 で返す。
 
     - 方向指定がない: 0.5（中立）
     - 一致する: 1.0
+    - 隣の方位（コンパスの誤差程度）: 0.5
     - 一致しない: 0.0
     - 相対方向だが facing が無く判定できない: 0.5
+
+    端末のコンパスは数度〜十数度ずれるため、隣接ビンは 0.5 として
+    候補を完全には切り捨てない（左前のドームが「左」に丸められて
+    無名の別施設に負けるのを防ぐ）。
     """
     directions = analysis.get("directions") or []
     facing_bearing = _parse_facing(facing)
@@ -912,26 +1164,39 @@ def _direction_match_score(bearing: float, analysis: dict, facing: Optional[str]
         delta = abs((bearing - facing_bearing + 180) % 360 - 180)
         return round(max(0.0, 1.0 - delta / 180.0), 3)
 
-    candidate_cardinal = CARDINAL_ORDER[round(bearing / 45) % 8]
+    candidate_cardinal_index = round(bearing / 45) % 8
+    relative = (bearing - facing_bearing + 360) % 360 if facing_bearing is not None else None
+    candidate_relative_index = round(relative / 45) % 8 if relative is not None else None
 
     evaluable = False
-    matched = False
+    best = 0.0
     for direction in directions:
         key = direction.get("key")
-        if direction.get("category") == "cardinal":
+        category = direction.get("category")
+        if category == "cardinal":
             evaluable = True
-            if key == candidate_cardinal:
-                matched = True
-        elif direction.get("category") == "relative" and facing_bearing is not None:
+            if key not in CARDINAL_ORDER:
+                continue
+            requested_index = CARDINAL_ORDER.index(key)
+            candidate_index = candidate_cardinal_index
+        elif category == "relative" and candidate_relative_index is not None:
             evaluable = True
-            relative = (bearing - facing_bearing + 360) % 360
-            relative_key = RELATIVE_ORDER[round(relative / 45) % 8]
-            if key == relative_key:
-                matched = True
+            if key not in RELATIVE_ORDER:
+                continue
+            requested_index = RELATIVE_ORDER.index(key)
+            candidate_index = candidate_relative_index
+        else:
+            continue
+
+        distance = _direction_bin_distance(requested_index, candidate_index)
+        if distance == 0:
+            best = max(best, 1.0)
+        elif distance == 1:
+            best = max(best, 0.5)
 
     if not evaluable:
         return 0.5
-    return 1.0 if matched else 0.0
+    return best
 
 
 def _tag_match_score(candidate: dict, analysis: dict, search_tags=None) -> float:
@@ -1035,6 +1300,36 @@ def write_timings_log(record):
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception as e:
         print(f"[timings log warning] {e}", file=sys.stderr)
+
+
+_DIRECTION_CHARS = set("前後左右斜め東西南北正面背面真手")
+
+
+def _content_feature_keywords(feature_keywords, analysis: dict) -> list:
+    """方向表現（左前・正面など）を除いたクラス語だけを返す。
+
+    「左前のドームの大きさは」のように方向詞が feature_keywords に残ると、
+    ``左前 ドーム`` で Nominatim を呼んでしまい、クラス語検索が働かない。
+    「右手前」のように複数の方向詞が連結される場合にも対応する。
+    """
+    direction_terms = set()
+    for direction in analysis.get("directions") or []:
+        for key in ("matched", "name"):
+            value = direction.get(key)
+            if value:
+                direction_terms.add(str(value))
+
+    content = []
+    for keyword in feature_keywords or []:
+        value = str(keyword)
+        stripped = value
+        for term in sorted(direction_terms, key=len, reverse=True):
+            stripped = stripped.replace(term, "")
+        # 方向詞だけで構成される語（左前・右手前など）は除外し、
+        # 固有名詞の一部に方向詞を含むだけの語（南館など）は残す。
+        if stripped and any(ch not in _DIRECTION_CHARS for ch in stripped):
+            content.append(value)
+    return content
 
 
 def _generic_profile_entry(feature_keywords, question: str):
@@ -1272,8 +1567,10 @@ def build_geolocate_result(
     # 「ホテル」「駅」のようなクラス語だけの質問は、Nominatim だと別の施設を
     # 拾いやすい（例: 「このホテルは何？」→ 数百m離れた別ホテル）。
     # クラス語だけの場合は Nominatim を飛ばし、Overpass のタグ検索に任せる。
-    generic_only = bool(feature_keywords) and all(
-        keyword in GENERIC_FEATURE_KEYWORDS for keyword in feature_keywords
+    # 「左前のドーム」のように方向詞が混ざる場合は、方向詞を除いて判定する。
+    content_keywords = _content_feature_keywords(feature_keywords, analysis)
+    generic_only = bool(content_keywords) and all(
+        keyword in GENERIC_FEATURE_KEYWORDS for keyword in content_keywords
     )
     resolved_name = (
         resolved_entities[0].get("matched_name", "") if resolved_entities else ""
@@ -1285,13 +1582,13 @@ def build_geolocate_result(
     generic_keyword = None
     if not resolved_name or resolved_name in GENERIC_FEATURE_KEYWORDS:
         generic_keyword, generic_profile = _generic_profile_entry(
-            feature_keywords, question
+            content_keywords, question
         )
     if generic_profile:
         search_tags = generic_profile
 
     # 駅は railway=station を優先する（近くの tram_stop に負けないように）。
-    if "駅" in feature_keywords:
+    if "駅" in content_keywords:
         search_tags = _prioritize_station_tags(search_tags)
 
     if timings is not None:
@@ -1300,8 +1597,8 @@ def build_geolocate_result(
     search_query = None
     if resolved_name and resolved_name not in GENERIC_FEATURE_KEYWORDS:
         search_query = resolved_name
-    elif feature_keywords and not generic_only:
-        search_query = " ".join(feature_keywords[:3])
+    elif content_keywords and not generic_only:
+        search_query = " ".join(content_keywords[:3])
     elif expanded_tags and not generic_only:
         # class=value 形式の場合は値部分だけを使う
         search_query = expanded_tags[0].split("=", 1)[-1].replace("_", " ")
